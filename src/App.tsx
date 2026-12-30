@@ -13,6 +13,7 @@ import ProjectCard from './components/ProjectCard'
 import KpiCard from './components/KpiCard'
 import Divider from './components/Divider'
 import Showcase from './components/home/Showcase'
+import SkylinesPreview from './components/skylines/SkylinesPreview'
 
 
 // Toggle between job-seeking and employed modes
@@ -122,6 +123,7 @@ function App() {
           <TextCarousel slides={heroTexts} />
         </motion.div>
 
+        <SkylinesPreview />
 
         {HIRING_MODE && (
           <>

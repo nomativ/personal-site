@@ -1,6 +1,6 @@
 # skylines-mcp demo
 
-A small city with a live agent, on a branch until it has a home on the site.
+A small city with a live agent. Its page is `/skylines`; the home page has a preview linking to it.
 
 - `sim.ts`: the city. Pure, deterministic functions.
 - `scripted.ts`: the first turn, from a real Rockdale session.
@@ -8,7 +8,7 @@ A small city with a live agent, on a branch until it has a home on the site.
 - `SkylinesDemo.tsx`: map, chat, plan card, Stop.
 - `/api/agent.ts`: Vercel Function that calls Claude, with spending caps.
 
-Preview: `pnpm dev`, then open `/?skylines`. The scripted first turn works without anything set up.
+Preview: `pnpm dev`, then open `/skylines`. The home page shows a preview that links there. The scripted first turn works without anything set up.
 The live agent needs `vercel dev` (so `/api` runs) and these environment variables:
 
 | Variable | What |
