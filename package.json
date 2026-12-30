@@ -10,8 +10,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@tailwindcss/postcss": "^4.0.7",
     "@tailwindcss/vite": "^4.0.7",
+    "@upstash/redis": "^1.41.1",
     "@vercel/speed-insights": "^1.2.0",
     "framer-motion": "^12.18.1",
     "lucide-react": "^0.516.0",

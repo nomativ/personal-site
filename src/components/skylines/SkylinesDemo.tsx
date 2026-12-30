@@ -3,10 +3,12 @@ import {
   City, Plan, Zone, ZONE_INFO, apply, createCity, impact, stats, tick, xy,
 } from './sim'
 import { FIRST_ASK, REPLY_BEFORE_CARD, WORK_STEPS, apartmentsPlan } from './scripted'
+import { runTurn, type PlanAnswer } from './live'
+import type Anthropic from '@anthropic-ai/sdk'
 
 type From = 'player' | 'agent' | 'system'
 interface Msg { id: number; from: From; text: string; card?: string }
-type Phase = 'intro' | 'working' | 'card' | 'stopped' | 'live'
+type Phase = 'intro' | 'working' | 'card' | 'stopped' | 'live' | 'thinking'
 
 const CELL = 26
 const ZONE_FILL: Record<Zone, string> = {
@@ -17,16 +19,29 @@ const ZONE_FILL: Record<Zone, string> = {
 }
 
 let nextId = 1
+const VISITOR_TURNS = 20
 
 export default function SkylinesDemo() {
-  const [city, setCity] = useState<City>(() => createCity())
+  const [city, setCityState] = useState<City>(() => createCity())
+  const cityRef = useRef(city)
+  const setCity = (c: City) => {
+    cityRef.current = c
+    setCityState(c)
+  }
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [phase, setPhase] = useState<Phase>('intro')
   const [step, setStep] = useState(0)
+  const [status, setStatus] = useState('')
   const [plan, setPlan] = useState<Plan | null>(null)
   const [leftOut, setLeftOut] = useState<number[]>([])
+  const [draft, setDraft] = useState('')
+  const [turns, setTurns] = useState(0)
   const timers = useRef<number[]>([])
   const listRef = useRef<HTMLDivElement>(null)
+  const answerRef = useRef<((a: PlanAnswer) => void) | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const historyRef = useRef<Anthropic.MessageParam[]>([])
+  const earlierRef = useRef('')
 
   const s = useMemo(() => stats(city), [city])
   const im = useMemo(() => (plan ? impact(city, plan, leftOut) : null), [city, plan, leftOut])
@@ -34,7 +49,10 @@ export default function SkylinesDemo() {
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' })
   }, [msgs, phase])
-  useEffect(() => () => timers.current.forEach(clearTimeout), [])
+  useEffect(() => () => {
+    timers.current.forEach(clearTimeout)
+    abortRef.current?.abort()
+  }, [])
 
   const say = (from: From, text: string, card?: string) =>
     setMsgs((m) => [...m, { id: nextId++, from, text, card }])
@@ -48,7 +66,7 @@ export default function SkylinesDemo() {
     })
     timers.current.push(
       window.setTimeout(() => {
-        const p = apartmentsPlan(city)
+        const p = apartmentsPlan(cityRef.current)
         setPlan(p)
         setLeftOut([])
         say('agent', REPLY_BEFORE_CARD, p.id)
@@ -61,25 +79,45 @@ export default function SkylinesDemo() {
     timers.current.forEach(clearTimeout)
     timers.current = []
     say('system', 'You pressed Stop.')
+    if (phase === 'thinking') {
+      abortRef.current?.abort()
+      setPlan(null)
+      answerRef.current = null
+      say('agent', 'Stopped. Anything already built stays; nothing else will change.')
+      setPhase('live')
+      return
+    }
     say('agent', 'Stopped. Nothing in the city changed.')
     setPhase('stopped')
   }
 
   function accept() {
     if (!plan) return
-    const res = apply(city, plan, leftOut, 'agent')
+    const res = apply(cityRef.current, plan, leftOut, 'agent')
     if (res.error) {
       say('agent', `I couldn't build it: ${res.error}`)
+      answerRef.current?.({ accepted: false })
+      answerRef.current = null
+      setPlan(null)
       return
     }
-    const done = impact(city, plan, leftOut)
+    const done = impact(cityRef.current, plan, leftOut)
     say('system', 'You accepted the plan.')
     setCity(res.city)
     setPlan(null)
+    const result =
+      `Built. Cost ${done.cost}. ${done.lostTotal} buildings went (about ${done.people} people), ` +
+      `about ${done.weeklyTaxLost} a week less in taxes until new buildings grow.`
+    if (answerRef.current) {
+      answerRef.current({ accepted: true, leftOut, result })
+      answerRef.current = null
+      return
+    }
+    earlierRef.current = `Earlier, the visitor asked: "${FIRST_ASK}" You offered a plan to rezone small houses as apartments, and they accepted it. ${result}`
     say(
       'agent',
       `Done. ${done.lostTotal} small houses are rezoned for apartments (about ${done.people} people move out first). ` +
-        `Taxes drop by about ${done.weeklyTaxLost} a week until apartments grow. Run a week to watch it fill.`,
+        `Taxes drop by about ${done.weeklyTaxLost} a week until apartments grow. Run a week to watch it fill, or ask me for something.`,
     )
     setPhase('live')
   }
@@ -87,42 +125,89 @@ export default function SkylinesDemo() {
   function reject() {
     say('system', 'You rejected the plan.')
     setPlan(null)
-    say('agent', "Okay, nothing changed. Tell me what should be different and I'll offer a new card.")
+    if (answerRef.current) {
+      answerRef.current({ accepted: false })
+      answerRef.current = null
+      return
+    }
+    earlierRef.current = `Earlier, the visitor asked: "${FIRST_ASK}" You offered a plan to rezone small houses as apartments, and they rejected it.`
+    say('agent', "Okay, nothing changed. Tell me what should be different, or ask for something else.")
     setPhase('live')
   }
 
+  async function send() {
+    const text = draft.trim()
+    if (!text || phase !== 'live' || turns >= VISITOR_TURNS) return
+    setDraft('')
+    setTurns((t) => t + 1)
+    say('player', text)
+    setPhase('thinking')
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+    const prefix = earlierRef.current ? `(${earlierRef.current})\n\n` : ''
+    earlierRef.current = ''
+    try {
+      await runTurn(historyRef.current, prefix + text, {
+        getCity: () => cityRef.current,
+        setCity,
+        signal: ctrl.signal,
+        emit: (e) => {
+          if (e.type === 'text') say('agent', e.text)
+          else if (e.type === 'status') setStatus(e.text)
+          else if (e.type === 'error') say('system', e.text)
+          else if (e.type === 'plan') {
+            answerRef.current = e.answer
+            setLeftOut([])
+            setPlan(e.plan)
+            say('agent', 'Here is the plan. Nothing changes until you answer the card.', e.plan.id)
+          }
+        },
+      })
+    } catch {
+      if (!ctrl.signal.aborted) say('system', "The agent couldn't answer just now. Try again.")
+    }
+    if (!ctrl.signal.aborted) setPhase('live')
+    setStatus('')
+  }
+
   function runWeek() {
-    setCity((c) => tick(c))
+    setCity(tick(cityRef.current))
+  }
+
+  function startOver() {
+    timers.current.forEach(clearTimeout)
+    abortRef.current?.abort()
+    answerRef.current = null
+    historyRef.current = []
+    earlierRef.current = ''
+    setCity(createCity())
+    setMsgs([])
+    setPlan(null)
+    setTurns(0)
+    setPhase('intro')
   }
 
   const toggle = (item: number) =>
     setLeftOut((l) => (l.includes(item) ? l.filter((x) => x !== item) : [...l, item]))
 
-  const working = phase === 'working'
+  const busy = phase === 'working' || phase === 'thinking'
+  const cardOpen = plan !== null
+  const statusLine = phase === 'working' ? `Step ${step + 1} of ${WORK_STEPS.length}: ${WORK_STEPS[step]}` : status
 
   return (
     <div className="flex w-full flex-col gap-4 text-white lg:flex-row">
       <div className="flex flex-col gap-3">
         <Hud city={city} balance={s.balance} population={s.population} />
-        <CityMap city={city} build={im?.cells.build ?? []} remove={im?.cells.remove ?? []} workAt={working || phase === 'card' ? plan ?? null : null} />
+        <CityMap city={city} build={im?.cells.build ?? []} remove={im?.cells.remove ?? []} workAt={busy || cardOpen ? plan : null} />
         <div className="flex gap-2">
           <button
             className="rounded-md bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20 disabled:opacity-40"
             onClick={runWeek}
-            disabled={working}
+            disabled={busy}
           >
             Run a week
           </button>
-          <button
-            className="rounded-md bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20 disabled:opacity-40"
-            onClick={() => {
-              timers.current.forEach(clearTimeout)
-              setCity(createCity())
-              setMsgs([])
-              setPlan(null)
-              setPhase('intro')
-            }}
-          >
+          <button className="rounded-md bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20" onClick={startOver}>
             Start over
           </button>
         </div>
@@ -133,18 +218,16 @@ export default function SkylinesDemo() {
           {msgs.map((m) => (
             <div key={m.id} className="flex flex-col gap-2">
               <Bubble from={m.from} text={m.text} />
-              {m.card && plan && plan.id === m.card && phase === 'card' && im && (
+              {m.card && plan && plan.id === m.card && im && (
                 <PlanCard plan={plan} leftOut={leftOut} toggle={toggle} impact={im} onAccept={accept} onReject={reject} />
               )}
             </div>
           ))}
         </div>
 
-        {working && (
+        {busy && (
           <div className="flex items-center justify-between border-t border-white/10 px-3 py-2 text-sm">
-            <span className="text-white/70">
-              Step {step + 1} of {WORK_STEPS.length}: {WORK_STEPS[step]}
-            </span>
+            <span className="text-white/70">{statusLine || 'Working'}</span>
             <button className="rounded-md bg-red-500/80 px-2.5 py-1 text-xs font-semibold hover:bg-red-500" onClick={stop}>
               Stop
             </button>
@@ -160,12 +243,22 @@ export default function SkylinesDemo() {
               {FIRST_ASK}
             </button>
           )}
-          {phase === 'live' && (
-            <input
-              className="w-full rounded-lg bg-white/10 p-2 text-sm placeholder:text-white/40"
-              placeholder="The live agent comes next"
-              disabled
-            />
+          {(phase === 'live' || phase === 'thinking') && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void send()
+              }}
+            >
+              <input
+                className="w-full rounded-lg bg-white/10 p-2 text-sm placeholder:text-white/40 disabled:opacity-50"
+                placeholder={turns >= VISITOR_TURNS ? "That's all your turns for today" : 'Ask the agent'}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                disabled={phase !== 'live' || turns >= VISITOR_TURNS}
+                maxLength={400}
+              />
+            </form>
           )}
         </div>
       </div>
