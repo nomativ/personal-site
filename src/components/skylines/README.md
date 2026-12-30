@@ -6,6 +6,7 @@ A small city with a live agent. Its page is `/skylines`; the home page has a pre
 - `scripted.ts`: the first turn, from a real Rockdale session.
 - `live.ts`: the browser side of the agent loop. Tools run here, against the sim.
 - `SkylinesDemo.tsx`: map, chat, plan card, Stop.
+- `SkylinesStory.tsx`: the story under the demo, empty for your own words. Pictures go in `public/skylines/`.
 - `/api/agent.ts`: Vercel Function that calls Claude, with spending caps.
 
 Preview: `pnpm dev`, then open `/skylines`. The home page shows a preview that links there. The scripted first turn works without anything set up.
