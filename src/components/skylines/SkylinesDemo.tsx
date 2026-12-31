@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Moon, Sun } from 'lucide-react'
+import { AnimatePresence, motion } from 'motion/react'
 import City3D from './City3D'
 import SoundButton from './SoundButton'
 import {
@@ -24,7 +25,9 @@ const ZONE_FILL: Record<Zone, string> = {
 let nextId = 1
 const VISITOR_TURNS = 20
 const WEEK_MS = 4000
-const QUIET_MS = 6000 // just the town, before the chat appears
+const QUIET_MS = 3000 // just the town, before the chat appears
+const TYPE_MS = 3000 // the first ask, typing itself
+const ENDING_MS = 9000 // the last caption, while the first new buildings go up
 const CHAT_WIDTH = 360 // the chat covers this much of the view on wide screens
 const NOTHING: number[] = []
 
@@ -49,15 +52,12 @@ export default function SkylinesDemo() {
   const [night, setNight] = useState(false)
   const [ready, setReady] = useState(false)
   const [shown, setShown] = useState(false)
+  // The first turn plays itself, with captions, until the visitor takes over.
+  const [guided, setGuided] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const [typed, setTyped] = useState<number | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
   const [chatHeight, setChatHeight] = useState(0)
 
-  useEffect(() => {
-    if (!ready) return
-    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    const t = window.setTimeout(() => setShown(true), still ? 500 : QUIET_MS)
-    return () => clearTimeout(t)
-  }, [ready])
   useEffect(() => {
     if (!chatRef.current) return
     const size = new ResizeObserver(([e]) => setChatHeight(Math.round(e.borderBoxSize[0].blockSize)))
@@ -90,12 +90,33 @@ export default function SkylinesDemo() {
   const say = (from: From, text: string, card?: string) =>
     setMsgs((m) => [...m, { id: nextId++, from, text, card }])
 
+  const later = (ms: number, run: () => void) => timers.current.push(window.setTimeout(run, ms))
+
+  /** The town is on screen. */
+  function open() {
+    if (ready) return // it opens again for every place visited
+    setReady(true)
+    if (!guided) return later(500, () => setShown(true))
+    setTyped(0)
+    later(QUIET_MS, () => setShown(true))
+    for (let i = 1; i <= script.ask.length; i++) later(QUIET_MS + 700 + (i / script.ask.length) * TYPE_MS, () => setTyped(i))
+    later(QUIET_MS + TYPE_MS + 1200, startScripted)
+  }
+
+  /** The visitor does something of their own: the captions leave, and nothing more starts by itself. */
+  function takeOver() {
+    timers.current.forEach(clearTimeout)
+    timers.current = []
+    setGuided(false)
+    setTyped(null)
+  }
+
   function startScripted() {
+    setTyped(null)
     say('player', script.ask)
     setPhase('working')
     setStep(0)
     setHood(-1)
-    const later = (ms: number, run: () => void) => timers.current.push(window.setTimeout(run, ms))
     let at = 0
     WORK_STEPS.forEach((w, i) => {
       later(at, () => {
@@ -115,8 +136,7 @@ export default function SkylinesDemo() {
   }
 
   function stop() {
-    timers.current.forEach(clearTimeout)
-    timers.current = []
+    takeOver()
     say('system', 'You pressed Stop.')
     if (phase === 'thinking') {
       abortRef.current?.abort()
@@ -155,9 +175,11 @@ export default function SkylinesDemo() {
     earlierRef.current = `Earlier, the visitor asked: "${script.ask}" You offered a plan ("${plan.title}"), and they accepted it. ${result}`
     say('agent', script.done(done))
     setPhase('live')
+    if (guided) later(ENDING_MS, () => setGuided(false))
   }
 
   function reject() {
+    takeOver()
     say('system', 'You rejected the plan.')
     const title = plan?.title
     setPlan(null)
@@ -174,6 +196,7 @@ export default function SkylinesDemo() {
   async function send() {
     const text = draft.trim()
     if (!text || phase !== 'live' || turns >= VISITOR_TURNS) return
+    takeOver()
     setDraft('')
     setTurns((t) => t + 1)
     say('player', text)
@@ -215,7 +238,7 @@ export default function SkylinesDemo() {
   }
 
   function startOver() {
-    timers.current.forEach(clearTimeout)
+    takeOver()
     abortRef.current?.abort()
     answerRef.current = null
     historyRef.current = []
@@ -230,8 +253,7 @@ export default function SkylinesDemo() {
   /** Leaves this place as it is and opens another. Work in progress stops, like pressing Stop. */
   function visit(area: Area) {
     if (area === city.area) return
-    timers.current.forEach(clearTimeout)
-    timers.current = []
+    takeOver()
     abortRef.current?.abort()
     answerRef.current = null
     const stopped: Msg[] = busy ? [{ id: nextId++, from: 'system', text: 'Stopped when you left. Nothing more changed.' }] : []
@@ -271,6 +293,13 @@ export default function SkylinesDemo() {
   }, [paused])
   const statusLine = phase === 'working' ? `Step ${step + 1} of ${WORK_STEPS.length}: ${WORK_STEPS[step].label}` : status
 
+  const caption = !guided || !ready ? ''
+    : !shown ? "You're the mayor."
+    : phase === 'intro' ? 'Say what you want.'
+    : phase === 'working' ? 'Your city manager does the legwork.'
+    : phase === 'card' ? 'Nothing changes until you say so.'
+    : 'Your city. Less busywork.'
+
   const reveal = `transition-opacity duration-[1800ms] ${shown ? 'opacity-100' : 'opacity-0'}`
 
   return (
@@ -286,7 +315,7 @@ export default function SkylinesDemo() {
           scan={phase === 'working' ? hood : null}
           inset={wide && msgs.length ? CHAT_WIDTH + 16 : 0}
           insetBottom={wide ? 0 : chatHeight + 12}
-          onReady={() => setReady(true)}
+          onReady={open}
           fallback={<CityMap city={city} build={im?.cells.build ?? NOTHING} remove={im?.cells.remove ?? NOTHING} workAt={plan} />}
         />
       </div>
@@ -313,6 +342,23 @@ export default function SkylinesDemo() {
           {night ? <Sun size={18} /> : <Moon size={18} />}
         </button>
         <SoundButton play={ready} night={night} />
+      </div>
+
+      <div aria-live="polite" className="pointer-events-none absolute inset-x-4 top-44 text-center lg:top-auto lg:right-[376px] lg:bottom-14">
+        <AnimatePresence mode="wait">
+          {caption && (
+            <motion.p
+              key={caption}
+              className="mx-auto w-fit rounded-lg bg-[#101a26]/60 px-4 py-2 text-lg font-medium tracking-tight text-balance lg:text-3xl"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.5 }}
+            >
+              {caption}
+            </motion.p>
+          )}
+        </AnimatePresence>
       </div>
 
       <div
@@ -351,9 +397,18 @@ export default function SkylinesDemo() {
           {(phase === 'intro' || phase === 'stopped') && (
             <button
               className="w-full rounded-lg bg-white/10 p-2 text-left text-sm hover:bg-white/20"
-              onClick={startScripted}
+              aria-label={script.ask}
+              onClick={() => {
+                takeOver()
+                startScripted()
+              }}
             >
-              {script.ask}
+              {typed === null ? script.ask : (
+                <>
+                  {script.ask.slice(0, typed)}
+                  <span className="opacity-0">{script.ask.slice(typed)}</span>
+                </>
+              )}
             </button>
           )}
           {(phase === 'live' || phase === 'thinking') && (

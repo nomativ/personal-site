@@ -3,12 +3,12 @@
 import { Area, City, Impact, Plan, PlanStep, houseLotsByHood, idx, touchesRoad, xy } from './sim'
 
 /** How long the camera stays with each neighborhood while the agent checks it. */
-export const HOOD_MS = 2000
+export const HOOD_MS = 1400
 
 export const WORK_STEPS: { label: string; ms: number; hoods?: boolean }[] = [
-  { label: 'Reading the city', ms: 1800 },
+  { label: 'Reading the city', ms: 600 },
   { label: 'Checking each neighborhood', ms: HOOD_MS * 4, hoods: true },
-  { label: 'Counting what would go', ms: 1400 },
+  { label: 'Counting what would go', ms: 600 },
 ]
 
 interface Script {
