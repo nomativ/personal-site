@@ -22,17 +22,18 @@ const remember = (on: boolean) => {
 export default function SoundButton({ play }: { play: boolean }) {
   const [audible, setAudible] = useState(false)
   const sound = useRef<Ambience | null>(null)
+  const muted = useRef(wasMuted())
   const button = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!play || !('AudioContext' in window)) return
     const a = new Ambience(setAudible)
     sound.current = a
-    if (!wasMuted()) a.start()
+    if (!muted.current) a.start()
     // Most browsers hold sound back until the first click, tap or key.
     const wake = (e: Event) => {
       if (button.current?.contains(e.target as Node)) return
-      if (!wasMuted() && !a.audible) a.start()
+      if (!muted.current && !a.audible) a.start()
     }
     const hide = () => a.setHidden(document.hidden)
     window.addEventListener('pointerup', wake)
@@ -57,6 +58,7 @@ export default function SoundButton({ play }: { play: boolean }) {
       onClick={() => {
         if (audible) sound.current?.mute()
         else sound.current?.start()
+        muted.current = audible
         remember(!audible)
       }}
     >

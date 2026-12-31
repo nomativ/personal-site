@@ -67,6 +67,7 @@ export default function SkylinesDemo() {
   const abortRef = useRef<AbortController | null>(null)
   const historyRef = useRef<Anthropic.MessageParam[]>([])
   const earlierRef = useRef('')
+  const turnRef = useRef<Promise<void>>(Promise.resolve())
 
   const s = useMemo(() => stats(city), [city])
   const im = useMemo(() => (plan ? impact(city, plan, leftOut) : null), [city, plan, leftOut])
@@ -127,7 +128,7 @@ export default function SkylinesDemo() {
     const res = apply(cityRef.current, plan, leftOut, 'agent')
     if (res.error) {
       say('agent', `I couldn't build it: ${res.error}`)
-      answerRef.current?.({ accepted: false })
+      answerRef.current?.({ accepted: false, problem: res.error })
       answerRef.current = null
       setPlan(null)
       return
@@ -138,7 +139,7 @@ export default function SkylinesDemo() {
     setPlan(null)
     const result =
       `Built. Cost ${done.cost}. ${done.lostTotal} buildings went (about ${done.people} people), ` +
-      `about ${done.weeklyTaxLost} a week less in taxes until new buildings grow.`
+      `Each week: ${weekly(done)}.`
     if (answerRef.current) {
       answerRef.current({ accepted: true, leftOut, result })
       answerRef.current = null
@@ -175,10 +176,13 @@ export default function SkylinesDemo() {
     setPhase('thinking')
     const ctrl = new AbortController()
     abortRef.current = ctrl
-    const prefix = earlierRef.current ? `(${earlierRef.current})\n\n` : ''
-    earlierRef.current = ''
+    // A turn that was just stopped may still be writing its last result to the history.
+    await turnRef.current
+    if (ctrl.signal.aborted) return
+    const history = historyRef.current
+    const message = (earlierRef.current ? `(${earlierRef.current})\n\n` : '') + text
     try {
-      await runTurn(historyRef.current, prefix + text, {
+      const turn = runTurn(history, message, {
         getCity: () => cityRef.current,
         setCity,
         signal: ctrl.signal,
@@ -194,9 +198,14 @@ export default function SkylinesDemo() {
           }
         },
       })
+      turnRef.current = turn.catch(() => {})
+      await turn
     } catch {
       if (!ctrl.signal.aborted) say('system', "The agent couldn't answer just now. Try again.")
     }
+    // What happened before the live chat is told once, by a message that got through.
+    if (history === historyRef.current && history.some((m) => m.content === message)) earlierRef.current = ''
+    if (abortRef.current !== ctrl) return
     if (!ctrl.signal.aborted) setPhase('live')
     setStatus('')
   }
@@ -324,6 +333,14 @@ export default function SkylinesDemo() {
       </div>
     </div>
   )
+}
+
+/** What a plan does to the weekly money, in words. */
+function weekly(im: ReturnType<typeof impact>): string {
+  const parts: string[] = []
+  if (im.weeklyTaxLost > 0) parts.push(`about ${im.weeklyTaxLost} less in taxes until new buildings fill up`)
+  if (im.weeklyUpkeep) parts.push(`${Math.abs(im.weeklyUpkeep)} ${im.weeklyUpkeep > 0 ? 'more' : 'less'} in road upkeep`)
+  return parts.join(', ') || 'no change'
 }
 
 /** Matches Tailwind's lg, where the chat sits over the city. */
@@ -459,7 +476,7 @@ function PlanCard({
         <dt className="text-white/50">Demolishes</dt>
         <dd>{lostText}</dd>
         <dt className="text-white/50">Each week</dt>
-        <dd>{im.weeklyTaxLost > 0 ? `about ${im.weeklyTaxLost} less in taxes until new buildings fill up` : 'no change'}</dd>
+        <dd>{weekly(im)}</dd>
       </dl>
       <div className="flex gap-2">
         <button className="rounded-md bg-blue-500 px-3 py-1.5 font-semibold hover:bg-blue-400" onClick={onAccept}>

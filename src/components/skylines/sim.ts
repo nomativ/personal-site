@@ -55,6 +55,8 @@ export interface Impact {
   lostTotal: number
   people: number
   weeklyTaxLost: number
+  /** Change in weekly road upkeep: more for new roads, less for removed ones. */
+  weeklyUpkeep: number
   cells: { build: number[]; remove: number[] }
 }
 
@@ -179,7 +181,8 @@ export function impact(c: City, plan: Plan, leftOut: number[] = []): Impact {
   const lost: Record<Zone, number> = { resLow: 0, resHigh: 0, com: 0, ind: 0 }
   const build = new Set<number>()
   const remove = new Set<number>()
-  let cost = 0
+  const newRoads = new Set<number>()
+  const goneRoads = new Set<number>()
   for (const step of plan.steps) {
     if (leftOut.includes(step.item)) continue
     for (const i of step.cells) {
@@ -191,7 +194,8 @@ export function impact(c: City, plan: Plan, leftOut: number[] = []): Impact {
         remove.add(i)
         lost[cell.zone!]++
       }
-      if (step.kind === 'road' && !cell.road) cost += ROAD_COST
+      if (step.kind === 'road' && !cell.road) newRoads.add(i)
+      if (step.kind === 'bulldoze' && cell.road) goneRoads.add(i)
       if (step.kind !== 'bulldoze') build.add(i)
     }
   }
@@ -202,7 +206,9 @@ export function impact(c: City, plan: Plan, leftOut: number[] = []): Impact {
     weeklyTaxLost += lost[z] * ZONE_INFO[z].tax
   }
   const lostTotal = Object.values(lost).reduce((a, b) => a + b, 0)
-  return { cost, lost, lostTotal, people, weeklyTaxLost, cells: { build: [...build], remove: [...remove] } }
+  const cost = newRoads.size * ROAD_COST
+  const weeklyUpkeep = (newRoads.size - goneRoads.size) * ROAD_UPKEEP
+  return { cost, lost, lostTotal, people, weeklyTaxLost, weeklyUpkeep, cells: { build: [...build], remove: [...remove] } }
 }
 
 /** Carry out the accepted steps. Refuses when the city can't pay. */
@@ -215,8 +221,9 @@ export function apply(c: City, plan: Plan, leftOut: number[], by: Builder): { ci
     if (leftOut.includes(step.item)) continue
     for (const i of step.cells) {
       const cell = next.cells[i]
-      if (step.kind === 'road') Object.assign(cell, { road: true, zone: null, built: false, by })
-      else if (step.kind === 'bulldoze') Object.assign(cell, { built: false, by })
+      if (step.kind === 'road') {
+        if (!cell.road) Object.assign(cell, { road: true, zone: null, built: false, by })
+      } else if (step.kind === 'bulldoze') Object.assign(cell, { road: false, zone: null, built: false, by })
       else if (step.kind === 'zone' && step.zone && !cell.road) {
         if (cell.zone !== step.zone) cell.built = false
         Object.assign(cell, { zone: step.zone, by })

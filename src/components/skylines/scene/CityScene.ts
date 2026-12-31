@@ -1,7 +1,7 @@
 // Draws the sim's city in 3D and shows what the agent is doing in it.
 // It only reads the city and the open plan; the sim and the chat stay in charge.
 import * as THREE from 'three'
-import { City, Plan, Zone, xy } from '../sim'
+import { City, Plan, Zone, touchesRoad, xy } from '../sim'
 import {
   ModelLibrary, buildingSite, craneArm, emptyLot, grassTuft, leafyTree, poplarTree, rand, wildflower,
 } from './models'
@@ -61,6 +61,7 @@ export class CityScene {
   private recent = new Map<number, number>() // cells the agent changed, and until when they matter
   private state: SceneState | null = null
   private roadKey = ''
+  private meadowKey = ''
   private now = 0
   private last = 0
   private smokeAt = 0
@@ -143,6 +144,12 @@ export class CityScene {
     if (roadKey !== this.roadKey) {
       this.roadKey = roadKey
       this.layStreets(city)
+    }
+    // Plants grow wherever there is no road and no lot, so clear and replant when that changes.
+    const meadowKey = city.cells.map((c) => (c.road ? 2 : c.zone ? 1 : 0)).join('')
+    if (meadowKey !== this.meadowKey) {
+      this.meadowKey = meadowKey
+      this.plant(city)
     }
     if (first) {
       this.scene.add(this.terrain(city))
@@ -251,7 +258,17 @@ export class CityScene {
     })
     if (!plan) return
     for (const step of plan.steps) {
-      if (leftOut.includes(step.item) || step.kind === 'bulldoze') continue
+      if (leftOut.includes(step.item)) continue
+      if (step.kind === 'bulldoze') {
+        for (const i of step.cells) {
+          if (!city.cells[i].road) continue
+          const mesh = new THREE.Mesh(this.models.get('newRoad', () => new THREE.BoxGeometry(1, 0.05, 1)), this.doomed)
+          this.place(mesh, i)
+          mesh.position.y = 0.03
+          this.ghosts.add(mesh)
+        }
+        continue
+      }
       for (const i of step.cells) {
         const cell = city.cells[i]
         if (cell.road || (cell.built && cell.zone === step.zone)) continue
@@ -275,11 +292,10 @@ export class CityScene {
       this.scene.remove(this.streets)
       this.streets.geometry.dispose()
     }
-    this.streets = new THREE.Mesh(streetGeometry(city), this.paint)
+    this.streets = new THREE.Mesh(city.cells.some((c) => c.road) ? streetGeometry(city) : new THREE.BufferGeometry(), this.paint)
     this.streets.receiveShadow = true
     this.streets.castShadow = true
     this.scene.add(this.streets)
-    this.plant(city)
   }
 
   /** Plants everything that grows where nothing is built. */
@@ -510,7 +526,7 @@ export class CityScene {
     const active: number[] = []
     this.recent.forEach((until, i) => {
       const cell = city.cells[i]
-      const unfinished = cell.by === 'agent' && cell.zone !== null && !cell.built
+      const unfinished = cell.by === 'agent' && cell.zone !== null && !cell.built && touchesRoad(city, i)
       if (unfinished || until > this.now) active.push(i)
       else this.recent.delete(i)
     })

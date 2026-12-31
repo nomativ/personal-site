@@ -92,12 +92,10 @@ export class Traffic {
       new THREE.InstancedMesh(carModel(), material, count - this.trucks),
       new THREE.InstancedMesh(truckModel(), material, this.trucks),
     ]
-    const cells = roadCells(city).filter(([x, y]) => !isJunction(city, x, y))
     for (let i = 0; i < count; i++) {
-      const [x, y] = cells[Math.floor(this.r() * cells.length)]
-      const ways = [0, 1, 2, 3].filter((k) => isRoad(city, x + DIRS[k][0], y + DIRS[k][1]))
-      const to = ways[Math.floor(this.r() * ways.length)] ?? 0
-      this.cars.push({ x, y, from: to, to, t: this.r() * 0.6, speed: 0, top: 0.75 + this.r() * 0.35, px: 0, pz: 0, hx: 1, hz: 0 })
+      const car: Car = { x: 0, y: 0, from: 0, to: 0, t: 0, speed: 0, top: 0.75 + this.r() * 0.35, px: 0, pz: 0, hx: 1, hz: 0 }
+      this.spawn(car)
+      this.cars.push(car)
     }
     const paint = new THREE.Color()
     for (const mesh of this.meshes) {
@@ -109,7 +107,22 @@ export class Traffic {
   }
 
   setCity(city: City) {
+    if (city === this.city) return
     this.city = city
+    // Cars on a road that has gone start again on one that's there.
+    for (const car of this.cars) {
+      const [dx, dy] = DIRS[car.to]
+      if (!isRoad(city, car.x, car.y) || !isRoad(city, car.x + dx, car.y + dy)) this.spawn(car)
+    }
+  }
+
+  private spawn(car: Car) {
+    const cells = roadCells(this.city).filter(([x, y]) => !isJunction(this.city, x, y))
+    if (!cells.length) return
+    const [x, y] = cells[Math.floor(this.r() * cells.length)]
+    const ways = [0, 1, 2, 3].filter((k) => isRoad(this.city, x + DIRS[k][0], y + DIRS[k][1]))
+    const to = ways[Math.floor(this.r() * ways.length)] ?? 0
+    Object.assign(car, { x, y, from: to, to, t: this.r() * 0.6, speed: 0 })
   }
 
   update(dt: number, now: number) {

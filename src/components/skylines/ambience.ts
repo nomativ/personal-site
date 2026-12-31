@@ -21,7 +21,7 @@ export class Ambience {
   private timers = new Set<number>()
   private chord = 0
   private begun = false
-  private wanted = true
+  private wanted = false
 
   constructor(private onChange: (audible: boolean) => void) {
     this.master.gain.value = 0

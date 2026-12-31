@@ -13,14 +13,14 @@ A small city with a live agent. Its page is `/skylines`; the home page has a pre
 - `/api/agent.ts`: Vercel Function that calls Claude, with spending caps.
 
 Preview: `pnpm dev`, then open `/skylines`. The home page shows a preview that links there. The scripted first turn works without anything set up.
-The live agent needs `vercel dev` (so `/api` runs) and these environment variables:
+The live agent runs under `pnpm dev` too (see `localAgent` in `vite.config.ts`). It needs these variables, in `.env.local` for local work (git ignores it) and in the Vercel project settings once deployed:
 
 | Variable | What |
 |---|---|
 | `ANTHROPIC_API_KEY` | Server only. Never put it in a `VITE_` variable. |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Set by the Upstash integration on Vercel. Required in production; local dev falls back to memory. |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Set by the Upstash integration on Vercel. `KV_REST_API_URL` and `KV_REST_API_TOKEN` work too. Required on every deployment, previews included; local dev falls back to memory. |
 | `SKYLINES_DAILY_CAP_USD` | Default 5. The route stops answering for the day once spend reaches it. |
 | `SKYLINES_CALLS_PER_VISITOR` | Default 80 model calls per visitor per day (a visitor turn can take a few). |
-| `SKYLINES_MODEL` | Default `claude-haiku-5-5`. |
+| `SKYLINES_MODEL` | Default `claude-haiku-5-5`. Must have a price in `api/agent.ts`, or the route stays off. |
 
 The spend counter uses list prices in `api/agent.ts`. Set a monthly limit in the Anthropic Console as a backstop.
