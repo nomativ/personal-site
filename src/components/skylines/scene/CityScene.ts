@@ -3,6 +3,7 @@
 import * as THREE from 'three'
 import { City, Plan, touchesRoad, xy } from '../sim'
 import { buildingSite, craneArm, emptyLot, rand } from './models'
+import { crumbling, dust, dustMaterial } from './dust'
 import { lampMap } from './lamplight'
 import { Edge, Lens, melting, windy } from './look'
 import { landGeometry, plants, pondGeometry, rocks, setPieces } from './nature'
@@ -30,6 +31,7 @@ const color = (c: string) => new THREE.Color(c)
 const DAY = { haze: color(HAZE), sun: color('#ffd08a'), sunlight: 4, sky: color('#c9d8f0'), ground: color('#a39a5c'), skylight: 1.55, motes: color('#ffe3a0').multiplyScalar(1.5) }
 const NIGHT = { haze: color('#18232c'), sun: color('#a3bccd'), sunlight: 1.35, sky: color('#5f83a0'), ground: color('#1b2126'), skylight: 0.95, motes: color('#ffd58a').multiplyScalar(2.6) }
 const DUSK = 5 // seconds from day to night
+const CLEAR = 3.8 // seconds for a place to turn to dust and drift off
 const PUFFS = 140
 const OPENING = 8 // seconds the camera takes to settle
 const DWELL = 6.5 // seconds the camera stays with each place
@@ -38,15 +40,16 @@ export class CityScene {
   private renderer: THREE.WebGLRenderer
   private scene = new THREE.Scene()
   private camera = new THREE.PerspectiveCamera(34, 1, 0.5, 260)
-  private models = new ModelLibrary()
+  private models: ModelLibrary
   private wind = { value: 0 }
-  private edge: Edge = { night: { value: 0 }, time: this.wind, lamps: { value: null }, half: { value: new THREE.Vector2(1, 1) }, corner: { value: CORNER }, haze: { value: new THREE.Color(HAZE) } }
+  private edge: Edge = { gone: { value: 0 }, here: { value: 1 }, night: { value: 0 }, time: this.wind, lamps: { value: null }, half: { value: new THREE.Vector2(1, 1) }, corner: { value: CORNER }, haze: { value: new THREE.Color(HAZE) } }
   private paint = melting(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }), this.edge, 'paint')
+  private ground = melting(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }), this.edge, 'ground', true)
   private doomed = new THREE.MeshStandardMaterial({ vertexColors: true, color: '#ff9a88', emissive: '#c8382a', emissiveIntensity: 0.5, roughness: 0.9 })
   private ghost = new THREE.MeshStandardMaterial({ color: '#6fb4e8', emissive: '#3b8fd9', emissiveIntensity: 0.45, transparent: true, opacity: 0.55 })
   private grass = melting(windy(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }), this.wind, 0.16), this.edge, 'plants')
   private trees = melting(windy(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }), this.wind, 0.006), this.edge, 'plants') // barely stirring
-  private water = new THREE.MeshStandardMaterial({ color: '#7fb3b8', roughness: 0.18, metalness: 0.1 })
+  private water = new THREE.MeshStandardMaterial({ color: '#7fb3b8', roughness: 0.18, metalness: 0.1, transparent: true })
   /** Headlight beams: added to the ground's color, without touching the sharpness kept in alpha. */
   private light = new THREE.MeshBasicMaterial({
     vertexColors: true, transparent: true, depthWrite: false, fog: false, opacity: 0, visible: false,
@@ -57,6 +60,11 @@ export class CityScene {
   private dark = 0 // 0 is day, 1 is night
   private darkTo = 0
   private lens: Lens
+  private passing: CityScene[] = [] // places turning to dust in front of this one
+  private height = { value: 1 }
+  private dustMat = dustMaterial(this.edge, this.sun, this.sky, this.height)
+  private shade = crumbling(this.edge)
+  private specks: THREE.Points | null = null // only while leaving
   private motes: THREE.Points
   private smokeMat = new THREE.MeshLambertMaterial({ color: '#fff6e6', transparent: true, opacity: 0.5 })
   private markerMat = new THREE.MeshBasicMaterial({ color: '#ffb04a', transparent: true, opacity: 0.9, depthWrite: false })
@@ -95,10 +103,15 @@ export class CityScene {
   private small: boolean
   private still: boolean
 
-  constructor(private host: HTMLElement) {
+  /**
+   * `from` is the scene on screen now, if there is one. This one takes over its renderer, models and
+   * camera, stands behind it while it turns to dust, and disposes of it.
+   */
+  constructor(private host: HTMLElement, from?: CityScene) {
     this.small = window.matchMedia('(max-width: 767px)').matches
     this.still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+    this.models = from?.models ?? new ModelLibrary()
+    this.renderer = from?.renderer ?? new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.small ? 1.5 : 2))
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFShadowMap
@@ -134,10 +147,77 @@ export class CityScene {
     this.motes = this.makeMotes()
     this.lens = new Lens(this.renderer)
     this.scene.add(this.ghosts, this.marker, this.puffMesh, this.motes)
+    if (from) {
+      from.setRunning(false)
+      this.now = this.smokeAt = from.now
+      this.look.copy(from.look)
+      this.glide.copy(from.glide)
+      this.dist = from.dist
+      this.near = from.near
+      this.shift = from.shift
+      this.dark = from.dark
+      this.passing = from.passing
+      from.passing = []
+      // Someone clicking fast: a place that has hardly shown is skipped, and the dust in front of it carries on.
+      if (from.edge.here.value < 0.3) from.dispose(true)
+      else {
+        from.leave()
+        this.passing.push(from)
+        if (this.passing.length > 2) this.passing.shift()!.dispose(true)
+      }
+      this.scene.add(...this.passing.map((p) => p.scene))
+      this.edge.here.value = 0
+    }
     this.shine()
   }
 
+  /** Starts turning to dust, inside the next place's scene and in its light. */
+  private leave() {
+    this.recent.clear()
+    this.state = { ...this.state!, plan: null, scan: null }
+    this.syncPlan()
+    const { city } = this.state
+    const things = this.scene.children.filter((o): o is THREE.Mesh => o instanceof THREE.Mesh && (o.material === this.paint || o.material === this.trees))
+    this.specks = dust(things, { x: city.w / 2 + 4, z: city.h / 2 + 4 }, this.dustMat, this.small)
+    for (const o of [this.sun, this.sky, this.marker, this.puffMesh, this.motes]) o.visible = false
+    this.scene.children.forEach((o) => {
+      if (o instanceof THREE.Mesh && o.material === this.ground) o.position.y = 0.003 // just above the next land
+    })
+    this.softenShadows()
+    this.scene.add(this.specks)
+  }
+
+  private softenShadows(on = true) {
+    this.scene.children.forEach((o) => (o.customDepthMaterial = on ? this.shade : undefined))
+  }
+
+  /** One frame of turning to dust. False once there is nothing left. */
+  private pass(dt: number): boolean {
+    this.now += dt
+    this.wind.value = this.now
+    this.edge.gone.value = Math.min(1, this.edge.gone.value + dt / CLEAR)
+    this.water.opacity = Math.min(this.water.opacity, Math.max(0, 1 - this.edge.gone.value * 2))
+    this.move(dt)
+    this.shine()
+    return this.edge.gone.value < 1
+  }
+
+  private makeWay(dt: number) {
+    if (!this.passing.length) return
+    this.passing = this.passing.filter((p) => {
+      if (!this.still && p.pass(dt)) return true
+      p.dispose(true)
+      return false
+    })
+    const here = Math.min(...this.passing.map((p) => p.edge.gone.value - 0.04), 1)
+    this.edge.here.value = this.passing.length ? here : 1
+    this.water.opacity = THREE.MathUtils.smoothstep(this.edge.here.value, 0.3, 0.7)
+    this.shine()
+    if (!this.passing.length) this.softenShadows(false)
+  }
+
   setNight(on: boolean, instant = false) {
+    this.passing.forEach((p) => (p.darkTo = on ? 1 : 0))
     this.darkTo = on ? 1 : 0
     if (instant || this.still) this.dark = this.darkTo
     this.shine()
@@ -155,7 +235,7 @@ export class CityScene {
     this.sky.color.lerpColors(DAY.sky, NIGHT.sky, k)
     this.sky.groundColor.lerpColors(DAY.ground, NIGHT.ground, k)
     this.sky.intensity = mix(DAY.skylight, NIGHT.skylight)
-    this.light.opacity = k
+    this.light.opacity = k * (1 - this.edge.gone.value) ** 2 * this.edge.here.value
     this.light.visible = k > 0
     const motes = this.motes.material as THREE.PointsMaterial
     motes.color.lerpColors(DAY.motes, NIGHT.motes, k)
@@ -173,6 +253,7 @@ export class CityScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.small ? 1.5 : 2, Math.max(1, Math.sqrt(4e6 / (w * h)))))
     this.renderer.setSize(w, h, false)
     this.lens.resize(w, h)
+    for (const p of [this, ...this.passing]) p.height.value = h * this.renderer.getPixelRatio()
     this.camera.aspect = w / h
     if (!this.running) this.draw(0)
   }
@@ -202,7 +283,7 @@ export class CityScene {
       this.edge.lamps.value = lampMap(city)
     }
     if (first) {
-      const land = new THREE.Mesh(landGeometry(city), this.paint)
+      const land = new THREE.Mesh(landGeometry(city), this.ground)
       const stones = new THREE.Mesh(rocks(city), this.paint)
       land.receiveShadow = stones.receiveShadow = true
       const half = halfSize(city)
@@ -218,6 +299,7 @@ export class CityScene {
     if (restarted) this.recent.clear()
     city.cells.forEach((_, i) => this.syncLot(i, first || restarted))
     this.syncPlan()
+    if (this.passing.length) this.softenShadows()
     if (!this.running) this.draw(0)
   }
 
@@ -228,19 +310,23 @@ export class CityScene {
     this.renderer.setAnimationLoop(on ? (t) => this.frame(t) : null)
   }
 
-  dispose() {
+  /** `handedOn`: the next place has taken over the renderer and the models. */
+  dispose(handedOn = false) {
     this.setRunning(false)
-    this.models.dispose()
+    this.scene.removeFromParent() // it may still be passing in front of another place
+    this.passing.forEach((p) => p.dispose(true))
     this.edge.lamps.value?.dispose()
     this.scene.traverse((o) => {
       if (o instanceof THREE.Mesh || o instanceof THREE.Points) o.geometry.dispose()
       if (o instanceof THREE.InstancedMesh) o.dispose()
       if (o instanceof THREE.DirectionalLight) o.dispose()
     })
-    for (const m of [this.paint, this.grass, this.trees, this.water, this.light, this.motes.material as THREE.Material, this.doomed, this.ghost, this.smokeMat, this.markerMat, this.pulse.material as THREE.Material]) m.dispose()
+    for (const m of [this.paint, this.ground, this.dustMat, this.shade, this.grass, this.trees, this.water, this.light, this.motes.material as THREE.Material, this.doomed, this.ghost, this.smokeMat, this.markerMat, this.pulse.material as THREE.Material]) m.dispose()
     this.lens.dispose()
+    if (handedOn) return
+    this.models.dispose()
     this.renderer.dispose()
-    this.renderer.forceContextLoss() // switching places makes a new one each time
+    this.renderer.forceContextLoss()
     this.renderer.domElement.remove()
   }
 
@@ -416,14 +502,8 @@ export class CityScene {
   private draw(dt: number) {
     if (!this.state) return
     this.now += dt
-    this.traffic?.update(dt, this.now)
-    this.walkers?.update(dt, this.now)
-    this.railway?.update(dt)
-    if (this.dark !== this.darkTo) {
-      const step = dt / DUSK
-      this.dark += Math.max(-step, Math.min(step, this.darkTo - this.dark))
-      this.shine()
-    }
+    this.makeWay(dt)
+    this.move(dt)
     this.runAnims()
     this.moveCranes()
     this.updatePuffs(dt)
@@ -432,6 +512,17 @@ export class CityScene {
     this.wind.value = this.still ? 0 : this.now
     this.motes.position.set(Math.sin(this.now * 0.11) * 0.8, Math.sin(this.now * 0.4) * 0.12, Math.cos(this.now * 0.09) * 0.8)
     this.lens.render(this.scene, this.camera, this.dist, this.edge.night.value)
+  }
+
+  /** Traffic, people, trains, and nightfall. */
+  private move(dt: number) {
+    this.traffic?.update(dt, this.now)
+    this.walkers?.update(dt, this.now)
+    this.railway?.update(dt)
+    if (this.dark === this.darkTo) return
+    const step = dt / DUSK
+    this.dark += Math.max(-step, Math.min(step, this.darkTo - this.dark))
+    this.shine()
   }
 
   private runAnims() {
@@ -455,6 +546,7 @@ export class CityScene {
   }
 
   private dust(at: THREE.Vector3, n: number) {
+    if (this.passing.length) return // enough in the air
     for (let k = 0; k < n && this.puffs.length < PUFFS; k++) {
       const a = (k / n) * Math.PI * 2 + Math.random()
       this.puffs.push({
@@ -466,7 +558,7 @@ export class CityScene {
   }
 
   private updatePuffs(dt: number) {
-    if (dt && this.now > this.smokeAt) {
+    if (dt && this.now > this.smokeAt && !this.passing.length) {
       this.smokeAt = this.now + 0.8
       const up = new THREE.Vector3(0, 1, 0)
       this.lots.forEach((lot, i) => {
@@ -596,7 +688,7 @@ export class CityScene {
     let [cx, cy] = [0, 0]
     if (!close) ({ dist, x: cx, y: cy } = this.fit(turn, high))
 
-    const blend = this.still || !dt ? 1 : 1 - Math.exp(-dt * pace)
+    const blend = this.still || (!dt && !this.passing.length) ? 1 : 1 - Math.exp(-dt * pace)
     if (blend === 1) {
       this.look.copy(to)
       this.glide.set(0, 0, 0)

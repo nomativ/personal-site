@@ -22,9 +22,14 @@ export default function City3D({ inset, insetBottom, night, onReady, fallback, c
   const readyRef = useRef(onReady)
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
 
+  const swap = useRef<(() => void) | null>(null)
+  const area = useRef(city.area)
+
   useEffect(() => {
     state.current = { city, plan, leftOut, remove, scan }
-    scene.current?.setState(state.current)
+    if (city.area === area.current) scene.current?.setState(state.current)
+    else swap.current?.()
+    area.current = city.area
   }, [city, plan, leftOut, remove, scan])
 
   useEffect(() => {
@@ -55,11 +60,18 @@ export default function City3D({ inset, insetBottom, night, onReady, fallback, c
     import('./scene/CityScene')
       .then((m) => {
         if (gone) return
-        const s = new m.CityScene(el)
-        scene.current = s
-        s.setNight(nightRef.current, true)
-        s.setState(state.current)
-        s.resize(...insetRef.current)
+        const show = (from?: CityScene) => {
+          const s = new m.CityScene(el, from)
+          scene.current = s
+          s.setNight(nightRef.current, !from)
+          s.resize(...insetRef.current)
+          s.setState(state.current)
+        }
+        show()
+        swap.current = () => {
+          show(scene.current ?? undefined) // the new one disposes of the old
+          run()
+        }
         size.observe(el)
         seen.observe(el)
         document.addEventListener('visibilitychange', run)
@@ -75,6 +87,7 @@ export default function City3D({ inset, insetBottom, night, onReady, fallback, c
       })
     return () => {
       gone = true
+      swap.current = null
       size.disconnect()
       seen.disconnect()
       document.removeEventListener('visibilitychange', run)

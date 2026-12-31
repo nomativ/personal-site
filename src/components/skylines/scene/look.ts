@@ -1,5 +1,6 @@
 // The storybook look: wind in the plants, land that melts away at its edges, and a lens with a soft tilt-shift blur and warm grade.
 import * as THREE from 'three'
+import { LOOSE } from './dust'
 
 /** Makes instanced plants sway gently from the root. `sway` is how far the tip moves for its height. */
 export function windy<M extends THREE.Material>(material: M, time: { value: number }, sway: number): M {
@@ -21,23 +22,26 @@ export function windy<M extends THREE.Material>(material: M, time: { value: numb
   return material
 }
 
-/** The land's shape, for fading it out, and its light: how far night has fallen (0 to 1), and where the lamps shine. */
-export interface Edge { night: { value: number }; time: { value: number }; lamps: { value: THREE.Texture | null }; half: { value: THREE.Vector2 }; corner: { value: number }; haze: { value: THREE.Color } }
+/** The land's shape, for fading it out, and its light: how far night has fallen (0 to 1), and where the lamps shine. `gone` and `here`: see dust.ts. */
+export interface Edge { gone: { value: number }; here: { value: number }; night: { value: number }; time: { value: number }; lamps: { value: THREE.Texture | null }; half: { value: THREE.Vector2 }; corner: { value: number }; haze: { value: THREE.Color } }
 
 /**
  * Lets a material melt into the haze toward the edge of the land. How soft each pixel should be
- * goes in the alpha channel, where the lens picks it up and blurs it.
+ * goes in the alpha channel, where the lens picks it up and blurs it. `land` is there from the start; anything else waits its turn.
  */
-export function melting<M extends THREE.Material>(material: M, edge: Edge, name: string): M {
+export function melting<M extends THREE.Material>(material: M, edge: Edge, name: string, land = false): M {
   const inner = material.onBeforeCompile
   material.onBeforeCompile = (shader, renderer) => {
     inner.call(material, shader, renderer)
-    Object.assign(shader.uniforms, { uHalf: edge.half, uCorner: edge.corner, uHaze: edge.haze, uNight: edge.night, uTime: edge.time, uLamps: edge.lamps })
+    Object.assign(shader.uniforms, { uGone: edge.gone, uHere: edge.here, uHalf: edge.half, uCorner: edge.corner, uHaze: edge.haze, uNight: edge.night, uTime: edge.time, uLamps: edge.lamps })
     shader.vertexShader = 'varying vec3 vLand;\n' + shader.vertexShader.replace(
       '#include <project_vertex>',
       '#include <project_vertex>\n  vLand = (inverse(viewMatrix) * mvPosition).xyz;',
     )
-    shader.fragmentShader = 'varying vec3 vLand;\nuniform float uTime;\nuniform sampler2D uLamps;\nuniform vec2 uHalf;\nuniform float uCorner;\nuniform vec3 uHaze;\nuniform float uNight;\n' + shader.fragmentShader.replace(
+    shader.fragmentShader = 'varying vec3 vLand;\nuniform float uTime;\nuniform sampler2D uLamps;\nuniform vec2 uHalf;\nuniform float uCorner;\nuniform vec3 uHaze;\nuniform float uNight;\n' + LOOSE + '\n' + shader.fragmentShader.replace(
+      '#include <clipping_planes_fragment>',
+      `if ((uGone > 0.0 && loose(vLand) < uGone)${land ? '' : ' || absent(vLand)'}) discard;`,
+    ).replace(
       // Lit windows and lamps are the only colors brighter than white; at night they shine.
       '#include <opaque_fragment>',
       `float lit;
@@ -52,7 +56,7 @@ export function melting<M extends THREE.Material>(material: M, edge: Edge, name:
         // Lights come on from the middle of the place outward as night falls.
         float reach = length(vLand.xz / uHalf);
         lit = smoothstep(reach * 0.6, reach * 0.6 + 0.3, uNight);
-        vec3 lamp = texture2D(uLamps, at / (uHalf * 2.0) + 0.5).rgb * lit;
+        vec3 lamp = texture2D(uLamps, at / (uHalf * 2.0) + 0.5).rgb * lit * (1.0 - smoothstep(0.15, 0.6, uGone)) * smoothstep(0.1, 0.7, uHere);
         outgoingLight += diffuseColor.rgb * lamp / (1.0 + vLand.y * vLand.y * 4.0);
         // Lit windows and lamps are the only colors brighter than white. At night they shine, each street its own way.
         float awake = 0.5 + 0.5 * sin(vLand.x * 1.9 + 0.7) * sin(vLand.z * 1.7 + vLand.y * 1.3);
@@ -68,7 +72,7 @@ export function melting<M extends THREE.Material>(material: M, edge: Edge, name:
         vec2 m = vLand.xz * 0.22 + vec2(uTime * 0.02, -uTime * 0.013);
         float mist = 0.5 + 0.5 * sin(m.x + sin(m.y * 1.4 + 1.0) * 1.3) * sin(m.y * 1.2 + sin(m.x * 0.8) * 1.5);
         mist = (0.08 + 0.42 * mist) * exp(-max(vLand.y, 0.0) * 1.1) * uNight;
-        vec3 glow = texture2D(uLamps, vLand.xz / (uHalf * 2.0) + 0.5).rgb * lit;
+        vec3 glow = texture2D(uLamps, vLand.xz / (uHalf * 2.0) + 0.5).rgb * lit * (1.0 - smoothstep(0.15, 0.6, uGone)) * smoothstep(0.1, 0.7, uHere);
         gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.052, 0.085, 0.112) + glow * 0.3, mist);
       }
       {

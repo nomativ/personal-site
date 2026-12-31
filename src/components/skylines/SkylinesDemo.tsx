@@ -94,7 +94,6 @@ export default function SkylinesDemo() {
 
   /** The town is on screen. */
   function open() {
-    if (ready) return // it opens again for every place visited
     setReady(true)
     if (!guided) return later(500, () => setShown(true))
     setTyped(0)
@@ -306,7 +305,6 @@ export default function SkylinesDemo() {
     <div className="relative h-svh min-h-[560px] w-full overflow-hidden text-white">
       <div className="absolute inset-0" onPointerDown={() => ready && setShown(true)}>
         <City3D
-          key={city.area}
           city={city}
           plan={plan}
           leftOut={leftOut}

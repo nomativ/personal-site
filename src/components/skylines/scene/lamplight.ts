@@ -22,7 +22,8 @@ export function lampMap(c: City): THREE.DataTexture {
       for (let i = Math.max(0, Math.floor(px - r)); i < Math.min(w, px + r); i++) {
         const near = 1 - ((i + 0.5 - px) ** 2 + (j + 0.5 - pz) ** 2) / (r * r)
         if (near <= 0) continue
-        const k = near ** 9 + near ** 3 * 0.07 // a bright heart and a long, faint tail
+        const n3 = near * near * near
+        const k = n3 * n3 * n3 + n3 * 0.07 // a bright heart and a long, faint tail
         const at = (j * w + i) * 3
         sum[at] += color.r * k
         sum[at + 1] += color.g * k
