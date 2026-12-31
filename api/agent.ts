@@ -10,7 +10,9 @@ const MODEL = process.env.SKYLINES_MODEL ?? 'claude-haiku-5-5'
 const DAILY_CAP_USD = limit('SKYLINES_DAILY_CAP_USD', 5)
 const CALLS_PER_VISITOR_PER_DAY = limit('SKYLINES_CALLS_PER_VISITOR', 80)
 const MAX_BODY_BYTES = 120_000
-const MAX_MESSAGES = 80
+const MAX_MESSAGES = 200 // 20 visitor messages take about 120
+const MAX_TOKENS = 6000 // room for thinking plus a full plan of cells
+const PROMPT_TOKENS = 4000 // more than the system prompt and tools take
 
 // List prices in dollars per million tokens. A model that isn't here can't be used,
 // because the daily cap couldn't count what it costs.
@@ -33,7 +35,7 @@ function limit(name: string, fallback: number): number {
 }
 
 /** Micro-dollars for one call. Cache reads count at the full input price, so the cap errs on the safe side. */
-function cost(price: (typeof PRICES)[string], u: Anthropic.Usage): number {
+function cost(price: (typeof PRICES)[string], u: Pick<Anthropic.Usage, 'input_tokens' | 'output_tokens'> & Partial<Anthropic.Usage>): number {
   const written = u.cache_creation_input_tokens ?? 0
   const read = u.cache_read_input_tokens ?? 0
   const rate = u.input_tokens + written + read > LONG_PROMPT ? (price.long ?? 1) : 1
@@ -144,11 +146,6 @@ async function incr(redis: Redis | null, key: string, by: number): Promise<numbe
   return v
 }
 
-async function get(redis: Redis | null, key: string): Promise<number> {
-  if (redis) return Number((await redis.get<number>(key)) ?? 0)
-  return memory.get(key) ?? 0
-}
-
 async function visitorKey(request: Request): Promise<string> {
   const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'local'
   const data = new TextEncoder().encode(`skylines:${ip}`)
@@ -168,7 +165,8 @@ export async function POST(request: Request): Promise<Response> {
   if (!price || (deployed && !redis)) return json({ error: 'not_configured' }, 503)
 
   const raw = await request.text()
-  if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) return json({ error: 'too_long' }, 413)
+  const bytes = new TextEncoder().encode(raw).length
+  if (bytes > MAX_BODY_BYTES) return json({ error: 'too_long' }, 413)
   let messages: Anthropic.MessageParam[]
   try {
     messages = (JSON.parse(raw) as { messages: Anthropic.MessageParam[] }).messages
@@ -184,25 +182,34 @@ export async function POST(request: Request): Promise<Response> {
   const spendKey = `skylines:spend:${day}` // micro-dollars
   const visitor = `skylines:visitor:${day}:${await visitorKey(request)}`
 
-  if ((await get(redis, spendKey)) >= DAILY_CAP_USD * 1_000_000) return json({ error: 'daily_cap' }, 429)
   if ((await incr(redis, visitor, 1)) > CALLS_PER_VISITOR_PER_DAY) return json({ error: 'visitor_cap' }, 429)
+  // Set aside the most this call could cost before making it, so calls that arrive together
+  // can't all slip under the cap. A token is at least one byte, so bytes are a safe ceiling.
+  const held = cost(price, { input_tokens: bytes + PROMPT_TOKENS, output_tokens: MAX_TOKENS })
+  if ((await incr(redis, spendKey, held)) > DAILY_CAP_USD * 1_000_000) {
+    await incr(redis, spendKey, -held)
+    return json({ error: 'daily_cap' }, 429)
+  }
 
   try {
     const client = new Anthropic()
     const response = await client.messages.create({
       model: MODEL,
-      max_tokens: 6000, // room for thinking plus a full plan of cells
+      max_tokens: MAX_TOKENS,
       output_config: { effort: 'low' },
       cache_control: { type: 'ephemeral' },
       system: SYSTEM,
       tools,
       messages,
     })
-    await incr(redis, spendKey, cost(price, response.usage))
+    await incr(redis, spendKey, cost(price, response.usage) - held)
     return json({ content: response.content, stop_reason: response.stop_reason })
   } catch (err) {
     // Never log the request itself: it holds what the visitor wrote.
     console.error('skylines agent:', err instanceof Error ? err.message : 'unknown error')
+    // Give the money back only when the call was surely not billed: refused by the API, or never sent.
+    // After a timeout it may have been, so that stays counted.
+    if ((err instanceof Anthropic.APIError && err.status) || !process.env.ANTHROPIC_API_KEY) await incr(redis, spendKey, -held)
     if (err instanceof Anthropic.AuthenticationError) return json({ error: 'not_configured' }, 503)
     if (err instanceof Anthropic.RateLimitError) return json({ error: 'busy' }, 429)
     if (err instanceof Anthropic.APIError) return json({ error: 'upstream', status: err.status }, 502)

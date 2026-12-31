@@ -22,7 +22,7 @@ const MAX_STEPS = 8
 const WEEK_SHOWN_MS = 700 // so the visitor sees each skipped week happen
 const LEGEND = "# road, . empty, h small houses, a apartments, s shops, i industry; capitals are zoned lots still waiting to grow"
 
-export function cityText(c: City): string {
+function cityText(c: City): string {
   const rows: string[] = []
   for (let y = 0; y < c.h; y++) {
     let row = ''
@@ -88,6 +88,10 @@ function toPlan(c: City, input: { title: string; steps: RawStep[] }, id: string)
     .filter((i) => !neighbors(c, i).some((k) => sure.has(k)))
   for (const s of steps)
     if (s.kind === 'road' && s.optional && needy.some((i) => neighbors(c, i).some((k) => s.cells.includes(k)))) s.optional = false
+  // Nor can clearing a road be left out when a later step zones that same spot.
+  steps.forEach((s, n) => {
+    if (s.kind === 'bulldoze' && s.cells.some((i) => c.cells[i].road && steps.slice(n + 1).some((z) => z.kind === 'zone' && z.cells.includes(i)))) s.optional = false
+  })
   return { id, title: input.title, steps }
 }
 
@@ -198,7 +202,7 @@ function pause(ms: number, signal: AbortSignal) {
 function errorText(code: string): string {
   switch (code) {
     case 'daily_cap':
-      return "The agent has used today's budget. Come back tomorrow, or keep building by hand."
+      return "The agent has used today's budget. Come back tomorrow."
     case 'visitor_cap':
       return "You've used today's turns with the agent. Come back tomorrow."
     case 'too_long':

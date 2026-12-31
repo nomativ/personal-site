@@ -22,7 +22,6 @@ export function windy<M extends THREE.Material>(material: M, time: { value: numb
 
 /** Draws the scene to a texture, then to the screen through the lens. */
 export class Lens {
-  drawn = { calls: 0, triangles: 0 }
   private target: THREE.WebGLRenderTarget
   private scene = new THREE.Scene()
   private camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
@@ -80,8 +79,6 @@ export class Lens {
   render(scene: THREE.Scene, camera: THREE.Camera) {
     this.renderer.setRenderTarget(this.target)
     this.renderer.render(scene, camera)
-    const { calls, triangles } = this.renderer.info.render
-    this.drawn = { calls, triangles }
     this.renderer.setRenderTarget(null)
     this.renderer.render(this.scene, this.camera)
   }

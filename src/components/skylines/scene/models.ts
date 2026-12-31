@@ -3,20 +3,12 @@
 // One map cell is 1 unit. The front of a building faces +z.
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
-import type { Zone } from '../sim'
+import { rng, type Zone } from '../sim'
 
 export type Rand = () => number
 type Tint = THREE.ColorRepresentation
 
-export function rand(seed: number): Rand {
-  let s = (seed * 2654435761) >>> 0
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0
-    let t = Math.imul(s ^ (s >>> 15), s | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
+export const rand = (seed: number): Rand => rng(seed * 2654435761)
 
 const pick = <T,>(r: Rand, list: T[]): T => list[Math.floor(r() * list.length)]
 

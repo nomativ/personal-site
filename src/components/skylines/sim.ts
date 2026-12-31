@@ -74,7 +74,8 @@ export const BASE_UPKEEP = 120 // services, per week
 export const idx = (c: City, x: number, y: number) => y * c.w + x
 export const xy = (c: City, i: number) => ({ x: i % c.w, y: Math.floor(i / c.w) })
 
-function rng(seed: number) {
+/** Repeatable random numbers: the same seed always gives the same run. */
+export function rng(seed: number) {
   let s = seed >>> 0
   return () => {
     s = (s + 0x6d2b79f5) >>> 0
@@ -242,7 +243,7 @@ export function houseLotsByHood(c: City): number[][] {
   return out
 }
 
-/** A short text view of the city, for the live agent later. */
+/** A short text view of the city, for the live agent. */
 export function describe(c: City): string {
   const s = stats(c)
   return [

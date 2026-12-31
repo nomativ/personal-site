@@ -24,3 +24,5 @@ The live agent runs under `pnpm dev` too (see `localAgent` in `vite.config.ts`).
 | `SKYLINES_MODEL` | Default `claude-haiku-5-5`. Must have a price in `api/agent.ts`, or the route stays off. |
 
 The spend counter uses list prices in `api/agent.ts`. Set a monthly limit in the Anthropic Console as a backstop.
+
+Tests: `pnpm test` covers the spending caps, what the route accepts, and the plan rules. They never call the real API. Keep them out of `api/`, where Vercel would publish them as endpoints.

@@ -1,7 +1,7 @@
 // Draws the sim's city in 3D and shows what the agent is doing in it.
 // It only reads the city and the open plan; the sim and the chat stay in charge.
 import * as THREE from 'three'
-import { City, Plan, Zone, touchesRoad, xy } from '../sim'
+import { City, Plan, touchesRoad, xy } from '../sim'
 import {
   ModelLibrary, buildingSite, craneArm, emptyLot, grassTuft, leafyTree, poplarTree, rand, wildflower,
 } from './models'
@@ -17,7 +17,7 @@ export interface SceneState {
   scan: number | null
 }
 
-interface Lot { key: string; zone: Zone | null; mesh: THREE.Mesh | null; part: THREE.Mesh | null; turn: number }
+interface Lot { key: string; mesh: THREE.Mesh | null; part: THREE.Mesh | null; turn: number }
 interface Anim { mesh: THREE.Mesh; start: number; length: number; kind: 'rise' | 'fall'; done?: () => void }
 interface Puff { p: THREE.Vector3; v: THREE.Vector3; age: number; life: number; size: number }
 
@@ -158,7 +158,8 @@ export class CityScene {
     }
     this.traffic?.setCity(city)
     // A new city object from Start over must not look like the agent's work.
-    const restarted = before !== null && city.week < before.city.week
+    const byAgent = (c: City) => c.cells.some((cell) => cell.by === 'agent')
+    const restarted = before !== null && (city.week < before.city.week || (byAgent(before.city) && !byAgent(city)))
     if (restarted) this.recent.clear()
     city.cells.forEach((_, i) => this.syncLot(i, first || restarted))
     this.syncPlan()
@@ -223,7 +224,7 @@ export class CityScene {
         this.dust(gone.position, 12)
       }
     }
-    const lot: Lot = { key, zone: cell.zone, mesh: null, part: null, turn: this.facing(i) }
+    const lot: Lot = { key, mesh: null, part: null, turn: this.facing(i) }
     this.lots[i] = lot
     if (!key) return
     const geometry =
@@ -614,11 +615,5 @@ export class CityScene {
     const beat = this.still ? 0 : (this.now % 1.6) / 1.6
     this.pulse.scale.setScalar(1 + beat * 0.55)
     ;(this.pulse.material as THREE.MeshBasicMaterial).opacity = 0.8 * (1 - beat)
-  }
-
-  /** For checks in dev: what the scene is showing. */
-  get info() {
-    const { calls, triangles } = this.lens.drawn
-    return { calls, triangles, cells: this.lots.length, sites: this.lots.filter((l) => l.key === 'site').length, ghosts: this.ghosts.children.length }
   }
 }
