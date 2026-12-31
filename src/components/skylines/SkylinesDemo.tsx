@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import City3D from './City3D'
+import SoundButton from './SoundButton'
 import {
   City, Plan, Zone, ZONE_INFO, apply, createCity, impact, stats, tick, xy,
 } from './sim'
-import { FIRST_ASK, REPLY_BEFORE_CARD, WORK_STEPS, apartmentsPlan } from './scripted'
+import { FIRST_ASK, HOOD_MS, REPLY_BEFORE_CARD, WORK_STEPS, apartmentsPlan } from './scripted'
 import { runTurn, type PlanAnswer } from './live'
 import type Anthropic from '@anthropic-ai/sdk'
 
@@ -20,6 +22,10 @@ const ZONE_FILL: Record<Zone, string> = {
 
 let nextId = 1
 const VISITOR_TURNS = 20
+const WEEK_MS = 4000
+const QUIET_MS = 6000 // just the town, before the chat appears
+const CHAT_WIDTH = 360 // the chat covers this much of the view on wide screens
+const NOTHING: number[] = []
 
 export default function SkylinesDemo() {
   const [city, setCityState] = useState<City>(() => createCity())
@@ -32,6 +38,25 @@ export default function SkylinesDemo() {
   const [phase, setPhase] = useState<Phase>('intro')
   const [step, setStep] = useState(0)
   const [status, setStatus] = useState('')
+  const [hood, setHood] = useState(-1)
+  const wide = useWide()
+  const [ready, setReady] = useState(false)
+  const [shown, setShown] = useState(false)
+  const chatRef = useRef<HTMLDivElement>(null)
+  const [chatHeight, setChatHeight] = useState(0)
+
+  useEffect(() => {
+    if (!ready) return
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const t = window.setTimeout(() => setShown(true), still ? 500 : QUIET_MS)
+    return () => clearTimeout(t)
+  }, [ready])
+  useEffect(() => {
+    if (!chatRef.current) return
+    const size = new ResizeObserver(([e]) => setChatHeight(Math.round(e.borderBoxSize[0].blockSize)))
+    size.observe(chatRef.current)
+    return () => size.disconnect()
+  }, [])
   const [plan, setPlan] = useState<Plan | null>(null)
   const [leftOut, setLeftOut] = useState<number[]>([])
   const [draft, setDraft] = useState('')
@@ -61,18 +86,24 @@ export default function SkylinesDemo() {
     say('player', FIRST_ASK)
     setPhase('working')
     setStep(0)
-    WORK_STEPS.forEach((_, i) => {
-      timers.current.push(window.setTimeout(() => setStep(i), i * 900))
+    setHood(-1)
+    const later = (ms: number, run: () => void) => timers.current.push(window.setTimeout(run, ms))
+    let at = 0
+    WORK_STEPS.forEach((w, i) => {
+      later(at, () => {
+        setStep(i)
+        setHood(-1)
+      })
+      if (w.hoods) cityRef.current.hoods.forEach((_, h) => later(at + h * HOOD_MS, () => setHood(h)))
+      at += w.ms
     })
-    timers.current.push(
-      window.setTimeout(() => {
-        const p = apartmentsPlan(cityRef.current)
-        setPlan(p)
-        setLeftOut([])
-        say('agent', REPLY_BEFORE_CARD, p.id)
-        setPhase('card')
-      }, WORK_STEPS.length * 900),
-    )
+    later(at, () => {
+      const p = apartmentsPlan(cityRef.current)
+      setPlan(p)
+      setLeftOut([])
+      say('agent', REPLY_BEFORE_CARD, p.id)
+      setPhase('card')
+    })
   }
 
   function stop() {
@@ -117,7 +148,7 @@ export default function SkylinesDemo() {
     say(
       'agent',
       `Done. ${done.lostTotal} small houses are rezoned for apartments (about ${done.people} people move out first). ` +
-        `Taxes drop by about ${done.weeklyTaxLost} a week until apartments grow. Run a week to watch it fill, or ask me for something.`,
+        `Taxes drop by about ${done.weeklyTaxLost} a week until apartments grow. Watch them go up, or ask me for something.`,
     )
     setPhase('live')
   }
@@ -170,10 +201,6 @@ export default function SkylinesDemo() {
     setStatus('')
   }
 
-  function runWeek() {
-    setCity(tick(cityRef.current))
-  }
-
   function startOver() {
     timers.current.forEach(clearTimeout)
     abortRef.current?.abort()
@@ -191,30 +218,63 @@ export default function SkylinesDemo() {
     setLeftOut((l) => (l.includes(item) ? l.filter((x) => x !== item) : [...l, item]))
 
   const busy = phase === 'working' || phase === 'thinking'
-  const cardOpen = plan !== null
-  const statusLine = phase === 'working' ? `Step ${step + 1} of ${WORK_STEPS.length}: ${WORK_STEPS[step]}` : status
+  // Weeks pass on their own, and wait while the agent works or a plan is open.
+  const paused = !shown || busy || plan !== null
+  useEffect(() => {
+    if (paused) return
+    const t = window.setInterval(() => {
+      if (!document.hidden) setCity(tick(cityRef.current))
+    }, WEEK_MS)
+    return () => clearInterval(t)
+  }, [paused])
+  const statusLine = phase === 'working' ? `Step ${step + 1} of ${WORK_STEPS.length}: ${WORK_STEPS[step].label}` : status
+
+  const reveal = `transition-opacity duration-[1800ms] ${shown ? 'opacity-100' : 'opacity-0'}`
 
   return (
-    <div className="flex w-full flex-col gap-4 text-white lg:flex-row">
-      <div className="flex flex-col gap-3">
-        <Hud city={city} balance={s.balance} population={s.population} />
-        <CityMap city={city} build={im?.cells.build ?? []} remove={im?.cells.remove ?? []} workAt={busy || cardOpen ? plan : null} />
-        <div className="flex gap-2">
-          <button
-            className="rounded-md bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20 disabled:opacity-40"
-            onClick={runWeek}
-            disabled={busy}
-          >
-            Run a week
-          </button>
-          <button className="rounded-md bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20" onClick={startOver}>
-            Start over
-          </button>
-        </div>
+    <div className="relative h-svh min-h-[560px] w-full overflow-hidden text-white">
+      <div className="absolute inset-0" onPointerDown={() => ready && setShown(true)}>
+        <City3D
+          city={city}
+          plan={plan}
+          leftOut={leftOut}
+          remove={im?.cells.remove ?? NOTHING}
+          scan={phase === 'working' ? hood : null}
+          inset={wide ? CHAT_WIDTH + 16 : 0}
+          insetBottom={wide ? 0 : chatHeight + 12}
+          onReady={() => setReady(true)}
+          fallback={<CityMap city={city} build={im?.cells.build ?? NOTHING} remove={im?.cells.remove ?? NOTHING} workAt={plan} />}
+        />
       </div>
 
-      <div className="flex min-h-[420px] w-full flex-col rounded-xl bg-white/5 lg:w-[360px]">
-        <div ref={listRef} className="flex flex-1 flex-col gap-2 overflow-y-auto p-3">
+      <div className={`pointer-events-none absolute inset-x-4 top-4 flex items-start justify-between gap-3 ${reveal}`} inert={!shown}>
+        <div className="flex flex-col items-start gap-2">
+          <div className="flex items-baseline gap-3 rounded-lg bg-[#101a26]/60 px-3 py-1.5">
+            <a href="/" className="pointer-events-auto text-sm text-white/70 hover:text-white">Edgar Priday</a>
+            <h1 className="text-sm font-semibold">skylines-mcp</h1>
+          </div>
+          <div className="rounded-lg bg-[#101a26]/60 px-3 py-1.5">
+            <Hud city={city} balance={s.balance} population={s.population} />
+          </div>
+        </div>
+      </div>
+      <div className="absolute top-4 right-4">
+        <SoundButton play={ready} />
+      </div>
+
+      <div
+        ref={chatRef}
+        inert={!shown}
+        className={`absolute inset-x-3 bottom-3 flex max-h-[50svh] flex-col rounded-xl bg-[#101a26]/80 lg:left-auto lg:right-4 lg:bottom-4 lg:max-h-[calc(100svh-5.5rem)] lg:w-[360px] ${reveal}`}
+      >
+        {msgs.length > 0 && (
+          <div className="flex justify-end border-b border-white/10 px-3 py-2">
+            <button className="rounded-md bg-white/10 px-2.5 py-1 text-xs hover:bg-white/20" onClick={startOver}>
+              Start over
+            </button>
+          </div>
+        )}
+        <div ref={listRef} className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto ${msgs.length ? 'p-3' : ''}`}>
           {msgs.map((m) => (
             <div key={m.id} className="flex flex-col gap-2">
               <Bubble from={m.from} text={m.text} />
@@ -234,7 +294,7 @@ export default function SkylinesDemo() {
           </div>
         )}
 
-        <div className="border-t border-white/10 p-3">
+        <div className={`p-3 ${msgs.length ? 'border-t border-white/10' : ''}`}>
           {(phase === 'intro' || phase === 'stopped') && (
             <button
               className="w-full rounded-lg bg-white/10 p-2 text-left text-sm hover:bg-white/20"
@@ -266,9 +326,21 @@ export default function SkylinesDemo() {
   )
 }
 
+/** Matches Tailwind's lg, where the chat sits over the city. */
+function useWide() {
+  const [wide, setWide] = useState(() => window.matchMedia('(min-width: 1024px)').matches)
+  useEffect(() => {
+    const q = window.matchMedia('(min-width: 1024px)')
+    const on = () => setWide(q.matches)
+    q.addEventListener('change', on)
+    return () => q.removeEventListener('change', on)
+  }, [])
+  return wide
+}
+
 function Hud({ city, balance, population }: { city: City; balance: number; population: number }) {
   return (
-    <div className="flex gap-4 text-sm">
+    <div className="flex flex-wrap gap-x-4 text-sm">
       <span>Week {city.week}</span>
       <span>Money {city.money.toLocaleString()}</span>
       <span className={balance < 0 ? 'text-red-300' : 'text-green-300'}>
@@ -279,6 +351,7 @@ function Hud({ city, balance, population }: { city: City; balance: number; popul
   )
 }
 
+/** The flat map, for browsers without WebGL. */
 function CityMap({ city, build, remove, workAt }: { city: City; build: number[]; remove: number[]; workAt: Plan | null }) {
   const buildSet = new Set(build)
   const removeSet = new Set(remove)

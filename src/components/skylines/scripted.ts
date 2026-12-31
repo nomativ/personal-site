@@ -5,7 +5,14 @@ import { City, Plan, houseLotsByHood, xy } from './sim'
 export const FIRST_ASK =
   "Find areas with small houses that could take apartments. Don't do a bunch, I like the low density. Maybe 10% per neighborhood."
 
-export const WORK_STEPS = ['Reading the city', 'Checking each neighborhood', 'Counting what would go']
+/** How long the camera stays with each neighborhood while the agent checks it. */
+export const HOOD_MS = 2000
+
+export const WORK_STEPS: { label: string; ms: number; hoods?: boolean }[] = [
+  { label: 'Reading the city', ms: 1800 },
+  { label: 'Checking each neighborhood', ms: HOOD_MS * 4, hoods: true },
+  { label: 'Counting what would go', ms: 1400 },
+]
 
 /** About 10% of each neighborhood's houses, picked as one tight cluster per neighborhood. */
 export function apartmentsPlan(c: City): Plan {
@@ -34,4 +41,4 @@ function dist(c: City, i: number, cx: number, cy: number) {
 }
 
 export const REPLY_BEFORE_CARD =
-  "Here's a plan. Each neighborhood is its own step, so you can leave any of them out. The houses come down when the game runs, and the lots stay empty until apartments grow."
+  "Here's a plan. Each neighborhood is its own step, so you can leave any of them out. The houses come down when you accept, and the apartments go up over the next few weeks."

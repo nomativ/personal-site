@@ -5,7 +5,10 @@ A small city with a live agent. Its page is `/skylines`; the home page has a pre
 - `sim.ts`: the city. Pure, deterministic functions.
 - `scripted.ts`: the first turn, from a real Rockdale session.
 - `live.ts`: the browser side of the agent loop. Tools run here, against the sim.
-- `SkylinesDemo.tsx`: map, chat, plan card, Stop.
+- `SkylinesDemo.tsx`: chat, plan card, Stop, and the clock (a week every 4 seconds, paused while the agent works or a plan is open).
+- `City3D.tsx`: loads the 3D view on demand; falls back to the flat map without WebGL.
+- `ambience.ts`, `SoundButton.tsx`: the background sound, generated with Web Audio, and its on/off button. Browsers may hold it until the first click or key.
+- `scene/`: the 3D city, in Three.js. `CityScene.ts` is the view and camera, `streets.ts` roads and traffic, `models.ts` the buildings and plants, `look.ts` the wind, tilt-shift blur and color grade. All models are made in code, so there are no asset licenses.
 - `SkylinesStory.tsx`: the story under the demo, empty for your own words. Pictures go in `public/skylines/`.
 - `/api/agent.ts`: Vercel Function that calls Claude, with spending caps.
 
