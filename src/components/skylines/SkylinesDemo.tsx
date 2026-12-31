@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Moon, Sun } from 'lucide-react'
 import City3D from './City3D'
 import SoundButton from './SoundButton'
 import {
-  City, Plan, Zone, ZONE_INFO, apply, createCity, impact, stats, tick, xy,
+  AREAS, Area, City, Plan, Zone, apply, createCity, impact, stats, tick, xy,
 } from './sim'
-import { FIRST_ASK, HOOD_MS, REPLY_BEFORE_CARD, WORK_STEPS, apartmentsPlan } from './scripted'
+import { HOOD_MS, SCRIPTS, WORK_STEPS } from './scripted'
 import { runTurn, type PlanAnswer } from './live'
 import type Anthropic from '@anthropic-ai/sdk'
 
@@ -27,6 +28,9 @@ const QUIET_MS = 6000 // just the town, before the chat appears
 const CHAT_WIDTH = 360 // the chat covers this much of the view on wide screens
 const NOTHING: number[] = []
 
+/** What a place looked like when the visitor left it, so coming back picks up there. */
+interface Saved { city: City; msgs: Msg[]; phase: Phase; plan: Plan | null; leftOut: number[]; history: Anthropic.MessageParam[]; earlier: string }
+
 export default function SkylinesDemo() {
   const [city, setCityState] = useState<City>(() => createCity())
   const cityRef = useRef(city)
@@ -34,12 +38,15 @@ export default function SkylinesDemo() {
     cityRef.current = c
     setCityState(c)
   }
+  const saved = useRef<Partial<Record<Area, Saved>>>({})
+  const script = SCRIPTS[city.area]
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [phase, setPhase] = useState<Phase>('intro')
   const [step, setStep] = useState(0)
   const [status, setStatus] = useState('')
   const [hood, setHood] = useState(-1)
   const wide = useWide()
+  const [night, setNight] = useState(false)
   const [ready, setReady] = useState(false)
   const [shown, setShown] = useState(false)
   const chatRef = useRef<HTMLDivElement>(null)
@@ -84,7 +91,7 @@ export default function SkylinesDemo() {
     setMsgs((m) => [...m, { id: nextId++, from, text, card }])
 
   function startScripted() {
-    say('player', FIRST_ASK)
+    say('player', script.ask)
     setPhase('working')
     setStep(0)
     setHood(-1)
@@ -99,10 +106,10 @@ export default function SkylinesDemo() {
       at += w.ms
     })
     later(at, () => {
-      const p = apartmentsPlan(cityRef.current)
+      const p = script.plan(cityRef.current)
       setPlan(p)
       setLeftOut([])
-      say('agent', REPLY_BEFORE_CARD, p.id)
+      say('agent', script.beforeCard, p.id)
       setPhase('card')
     })
   }
@@ -145,24 +152,21 @@ export default function SkylinesDemo() {
       answerRef.current = null
       return
     }
-    earlierRef.current = `Earlier, the visitor asked: "${FIRST_ASK}" You offered a plan to rezone small houses as apartments, and they accepted it. ${result}`
-    say(
-      'agent',
-      `Done. ${done.lostTotal} small houses are rezoned for apartments (about ${done.people} people move out first). ` +
-        `Taxes drop by about ${done.weeklyTaxLost} a week until apartments grow. Watch them go up, or ask me for something.`,
-    )
+    earlierRef.current = `Earlier, the visitor asked: "${script.ask}" You offered a plan ("${plan.title}"), and they accepted it. ${result}`
+    say('agent', script.done(done))
     setPhase('live')
   }
 
   function reject() {
     say('system', 'You rejected the plan.')
+    const title = plan?.title
     setPlan(null)
     if (answerRef.current) {
       answerRef.current({ accepted: false })
       answerRef.current = null
       return
     }
-    earlierRef.current = `Earlier, the visitor asked: "${FIRST_ASK}" You offered a plan to rezone small houses as apartments, and they rejected it.`
+    earlierRef.current = `Earlier, the visitor asked: "${script.ask}" You offered a plan ("${title}"), and they rejected it.`
     say('agent', "Okay, nothing changed. Tell me what should be different, or ask for something else.")
     setPhase('live')
   }
@@ -216,11 +220,40 @@ export default function SkylinesDemo() {
     answerRef.current = null
     historyRef.current = []
     earlierRef.current = ''
-    setCity(createCity())
+    setCity(createCity(city.area))
     setMsgs([])
     setPlan(null)
     setTurns(0)
     setPhase('intro')
+  }
+
+  /** Leaves this place as it is and opens another. Work in progress stops, like pressing Stop. */
+  function visit(area: Area) {
+    if (area === city.area) return
+    timers.current.forEach(clearTimeout)
+    timers.current = []
+    abortRef.current?.abort()
+    answerRef.current = null
+    const stopped: Msg[] = busy ? [{ id: nextId++, from: 'system', text: 'Stopped when you left. Nothing more changed.' }] : []
+    saved.current[city.area] = {
+      city: cityRef.current,
+      msgs: [...msgs, ...stopped],
+      phase: phase === 'working' ? 'stopped' : phase === 'thinking' ? 'live' : phase,
+      plan: busy ? null : plan,
+      leftOut,
+      history: historyRef.current,
+      earlier: earlierRef.current,
+    }
+    const back = saved.current[area]
+    historyRef.current = back?.history ?? []
+    earlierRef.current = back?.earlier ?? ''
+    setCity(back?.city ?? createCity(area))
+    setMsgs(back?.msgs ?? [])
+    setPhase(back?.phase ?? 'intro')
+    setPlan(back?.plan ?? null)
+    setLeftOut(back?.leftOut ?? [])
+    setStatus('')
+    setHood(-1)
   }
 
   const toggle = (item: number) =>
@@ -244,12 +277,14 @@ export default function SkylinesDemo() {
     <div className="relative h-svh min-h-[560px] w-full overflow-hidden text-white">
       <div className="absolute inset-0" onPointerDown={() => ready && setShown(true)}>
         <City3D
+          key={city.area}
           city={city}
           plan={plan}
           leftOut={leftOut}
           remove={im?.cells.remove ?? NOTHING}
+          night={night}
           scan={phase === 'working' ? hood : null}
-          inset={wide ? CHAT_WIDTH + 16 : 0}
+          inset={wide && msgs.length ? CHAT_WIDTH + 16 : 0}
           insetBottom={wide ? 0 : chatHeight + 12}
           onReady={() => setReady(true)}
           fallback={<CityMap city={city} build={im?.cells.build ?? NOTHING} remove={im?.cells.remove ?? NOTHING} workAt={plan} />}
@@ -265,10 +300,19 @@ export default function SkylinesDemo() {
           <div className="rounded-lg bg-[#101a26]/60 px-3 py-1.5">
             <Hud city={city} balance={s.balance} population={s.population} />
           </div>
+          <AreaTabs area={city.area} onVisit={visit} />
         </div>
       </div>
-      <div className="absolute top-4 right-4">
-        <SoundButton play={ready} />
+      <div className="absolute top-4 right-4 flex gap-2">
+        <button
+          type="button"
+          aria-label={night ? 'Switch to day' : 'Switch to night'}
+          className="rounded-lg bg-[#101a26]/60 p-2 text-white/90 hover:bg-[#101a26]/85"
+          onClick={() => setNight(!night)}
+        >
+          {night ? <Sun size={18} /> : <Moon size={18} />}
+        </button>
+        <SoundButton play={ready} night={night} />
       </div>
 
       <div
@@ -288,7 +332,7 @@ export default function SkylinesDemo() {
             <div key={m.id} className="flex flex-col gap-2">
               <Bubble from={m.from} text={m.text} />
               {m.card && plan && plan.id === m.card && im && (
-                <PlanCard plan={plan} leftOut={leftOut} toggle={toggle} impact={im} onAccept={accept} onReject={reject} />
+                <PlanCard area={city.area} plan={plan} leftOut={leftOut} toggle={toggle} impact={im} onAccept={accept} onReject={reject} />
               )}
             </div>
           ))}
@@ -309,7 +353,7 @@ export default function SkylinesDemo() {
               className="w-full rounded-lg bg-white/10 p-2 text-left text-sm hover:bg-white/20"
               onClick={startScripted}
             >
-              {FIRST_ASK}
+              {script.ask}
             </button>
           )}
           {(phase === 'live' || phase === 'thinking') && (
@@ -353,6 +397,25 @@ function useWide() {
     return () => q.removeEventListener('change', on)
   }, [])
   return wide
+}
+
+/** Switches between the places. Centered on wide screens, under the stats on phones. */
+function AreaTabs({ area, onVisit }: { area: Area; onVisit: (a: Area) => void }) {
+  return (
+    <div role="group" aria-label="Choose a place" className="pointer-events-auto flex gap-1 rounded-lg bg-[#101a26]/60 p-1 text-sm lg:absolute lg:left-1/2 lg:-translate-x-1/2">
+      {(Object.keys(AREAS) as Area[]).map((a) => (
+        <button
+          key={a}
+          type="button"
+          aria-pressed={a === area}
+          onClick={() => onVisit(a)}
+          className={`rounded-md px-3 py-1 ${a === area ? 'bg-white/20 font-semibold' : 'text-white/70 hover:bg-white/10 hover:text-white'}`}
+        >
+          {AREAS[a].name}
+        </button>
+      ))}
+    </div>
+  )
 }
 
 function Hud({ city, balance, population }: { city: City; balance: number; population: number }) {
@@ -437,8 +500,9 @@ function Bubble({ from, text }: { from: From; text: string }) {
 }
 
 function PlanCard({
-  plan, leftOut, toggle, impact: im, onAccept, onReject,
+  area, plan, leftOut, toggle, impact: im, onAccept, onReject,
 }: {
+  area: Area
   plan: Plan
   leftOut: number[]
   toggle: (item: number) => void
@@ -451,8 +515,8 @@ function PlanCard({
       ? 'nothing'
       : (Object.keys(im.lost) as Zone[])
           .filter((z) => im.lost[z] > 0)
-          .map((z) => `${im.lost[z]} ${ZONE_INFO[z].name}`)
-          .join(', ') + ` (about ${im.people} people live there)`
+          .map((z) => `${im.lost[z]} ${AREAS[area].zones[z].name}`)
+          .join(', ') + (im.people ? ` (about ${im.people} people live there)` : '')
   return (
     <div className="rounded-lg border border-white/15 bg-[#14202f] p-3 text-sm">
       <p className="mb-2 font-semibold">Plan: {plan.title}</p>

@@ -5,6 +5,7 @@ interface Props extends SceneState {
   /** Pixels the chat covers on the right (wide screens) and at the bottom (phones). */
   inset: number
   insetBottom: number
+  night: boolean
   /** Called once the town is on screen, or the fallback is. */
   onReady: () => void
   /** Shown instead when the browser can't do 3D. */
@@ -12,11 +13,12 @@ interface Props extends SceneState {
 }
 
 // Three.js loads only when this mounts, so the home page never pays for it.
-export default function City3D({ inset, insetBottom, onReady, fallback, city, plan, leftOut, remove, scan }: Props) {
+export default function City3D({ inset, insetBottom, night, onReady, fallback, city, plan, leftOut, remove, scan }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const scene = useRef<CityScene | null>(null)
   const state = useRef<SceneState>({ city, plan, leftOut, remove, scan })
   const insetRef = useRef([inset, insetBottom] as const)
+  const nightRef = useRef(night)
   const readyRef = useRef(onReady)
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
 
@@ -29,6 +31,11 @@ export default function City3D({ inset, insetBottom, onReady, fallback, city, pl
     insetRef.current = [inset, insetBottom]
     scene.current?.resize(inset, insetBottom)
   }, [inset, insetBottom])
+
+  useEffect(() => {
+    nightRef.current = night
+    scene.current?.setNight(night)
+  }, [night])
 
   useEffect(() => {
     readyRef.current = onReady
@@ -50,6 +57,7 @@ export default function City3D({ inset, insetBottom, onReady, fallback, city, pl
         if (gone) return
         const s = new m.CityScene(el)
         scene.current = s
+        s.setNight(nightRef.current, true)
         s.setState(state.current)
         s.resize(...insetRef.current)
         size.observe(el)

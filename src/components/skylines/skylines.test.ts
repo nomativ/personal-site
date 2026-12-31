@@ -2,7 +2,8 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { runTurn } from './live'
-import { City, Plan, PlanStep, apply, createCity, idx, impact, tick } from './sim'
+import { SCRIPTS } from './scripted'
+import { AREAS, Area, City, Plan, PlanStep, apply, createCity, idx, impact, stats, tick, touchesRoad } from './sim'
 
 const city = createCity()
 const at = (x: number, y: number) => idx(city, x, y)
@@ -176,4 +177,29 @@ test('a road cell listed twice is paid for once, and roads already there stay as
   const c = build(city, p)
   expect(c.money).toBe(city.money - 40)
   expect(c.cells[at(0, 2)].by).toBe('start')
+})
+
+test.each(Object.keys(AREAS) as Area[])('%s starts healthy, and its first plan works', (area) => {
+  const c = createCity(area)
+  expect(stats(c).balance).toBeGreaterThan(0)
+  const p = SCRIPTS[area].plan(c)
+  expect(p.steps.every((s) => s.cells.length > 0 && s.cells.every((i) => i >= 0 && i < c.cells.length))).toBe(true)
+  const after = apply(c, p, [], 'agent')
+  expect(after.error).toBeUndefined()
+  // Whatever it zones can be reached, so it will grow.
+  for (const s of p.steps) if (s.kind === 'zone') for (const i of s.cells) {
+    expect(after.city.cells[i].zone).toBe(s.zone)
+    expect(touchesRoad(after.city, i)).toBe(true)
+  }
+  expect(SCRIPTS[area].done(impact(c, p))).not.toMatch(/NaN|undefined/)
+})
+
+test('the agent is told which place it is in, in that place\'s own words', async () => {
+  const farm = createCity('farmland')
+  const history: Anthropic.MessageParam[] = []
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(callTool('get_city', {})).mockResolvedValue(done()))
+  await runTurn(history, 'x', { getCity: () => farm, setCity() {}, signal: new AbortController().signal, emit() {} })
+  const text = String((history[2].content as Anthropic.ToolResultBlockParam[])[0].content)
+  expect(text).toContain('This is Farmland')
+  expect(text).toContain('i (ind) fields')
 })

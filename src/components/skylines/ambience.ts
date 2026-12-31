@@ -22,6 +22,8 @@ export class Ambience {
   private chord = 0
   private begun = false
   private wanted = false
+  /** Crickets instead of birds. */
+  night = false
 
   constructor(private onChange: (audible: boolean) => void) {
     this.master.gain.value = 0
@@ -201,6 +203,7 @@ export class Ambience {
     }
   }
 
+  /** Birdsong by day, crickets in threes by night. */
   private birds() {
     if (this.ctx.state === 'running') {
       const pan = this.ctx.createStereoPanner()
@@ -209,23 +212,24 @@ export class Ambience {
       far.gain.value = 0.25
       pan.connect(far).connect(this.master)
       pan.connect(this.room)
-      const base = 2300 + Math.random() * 1300
-      const chirps = 2 + Math.floor(Math.random() * 4)
+      const { night } = this
+      const base = night ? 4100 + Math.random() * 500 : 2300 + Math.random() * 1300
+      const chirps = night ? 6 + Math.floor(Math.random() * 4) * 3 : 2 + Math.floor(Math.random() * 4)
       let at = this.ctx.currentTime + 0.05
       for (let i = 0; i < chirps; i++) {
-        const long = 0.07 + Math.random() * 0.09
-        const from = base * (0.92 + Math.random() * 0.2)
+        const long = night ? 0.035 : 0.07 + Math.random() * 0.09
+        const from = night ? base : base * (0.92 + Math.random() * 0.2)
         const o = this.ctx.createOscillator()
         const g = this.ctx.createGain()
         o.frequency.setValueAtTime(from, at)
-        o.frequency.exponentialRampToValueAtTime(from * (Math.random() < 0.5 ? 1.22 : 0.84), at + long)
+        o.frequency.exponentialRampToValueAtTime(from * (night ? 1.01 : Math.random() < 0.5 ? 1.22 : 0.84), at + long)
         g.gain.setValueAtTime(0, at)
-        g.gain.linearRampToValueAtTime(0.011, at + long * 0.3)
+        g.gain.linearRampToValueAtTime(night ? 0.005 : 0.011, at + long * 0.3)
         g.gain.linearRampToValueAtTime(0, at + long)
         o.connect(g).connect(pan)
         o.start(at)
         o.stop(at + long + 0.02)
-        at += long + 0.05 + Math.random() * 0.12
+        at += long + (night ? (i % 3 === 2 ? 0.32 : 0.025) : 0.05 + Math.random() * 0.12)
       }
     }
     this.after(4 + Math.random() * 9, () => this.birds())

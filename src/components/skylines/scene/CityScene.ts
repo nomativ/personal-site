@@ -2,11 +2,14 @@
 // It only reads the city and the open plan; the sim and the chat stay in charge.
 import * as THREE from 'three'
 import { City, Plan, touchesRoad, xy } from '../sim'
-import {
-  ModelLibrary, buildingSite, craneArm, emptyLot, grassTuft, leafyTree, poplarTree, rand, wildflower,
-} from './models'
-import { Lens, windy } from './look'
-import { DIRS, REACH, Traffic, isRoad, streetGeometry, worldX, worldZ } from './streets'
+import { buildingSite, craneArm, emptyLot, rand } from './models'
+import { lampMap } from './lamplight'
+import { Edge, Lens, melting, windy } from './look'
+import { landGeometry, plants, pondGeometry, rocks, setPieces } from './nature'
+import { CORNER, halfSize, outskirts } from './outskirts'
+import { ModelLibrary, ploughed } from './places'
+import { Railway } from './railway'
+import { DIRS, Traffic, Walkers, isRoad, parkedCars, streetGeometry, worldX, worldZ } from './streets'
 
 export interface SceneState {
   city: City
@@ -21,29 +24,38 @@ interface Lot { key: string; mesh: THREE.Mesh | null; part: THREE.Mesh | null; t
 interface Anim { mesh: THREE.Mesh; start: number; length: number; kind: 'rise' | 'fall'; done?: () => void }
 interface Puff { p: THREE.Vector3; v: THREE.Vector3; age: number; life: number; size: number }
 
-interface Spot { x: number; z: number; s: number; color: THREE.Color }
-
-const HAZE = '#e3e2c8'
+const HAZE = '#e6e2cc'
+/** The light by day and by night. In between, everything is mixed. */
+const color = (c: string) => new THREE.Color(c)
+const DAY = { haze: color(HAZE), sun: color('#ffd08a'), sunlight: 4, sky: color('#c9d8f0'), ground: color('#a39a5c'), skylight: 1.55, motes: color('#ffe3a0').multiplyScalar(1.5) }
+const NIGHT = { haze: color('#18232c'), sun: color('#a3bccd'), sunlight: 1.35, sky: color('#5f83a0'), ground: color('#1b2126'), skylight: 0.95, motes: color('#ffd58a').multiplyScalar(2.6) }
+const DUSK = 5 // seconds from day to night
 const PUFFS = 140
-const OPENING = 9 // seconds the camera takes to come down into town
+const OPENING = 8 // seconds the camera takes to settle
 const DWELL = 6.5 // seconds the camera stays with each place
-
-/** Meadow color: slow drifts from deep green to sunlit yellow-green. */
-function grassColor(x: number, z: number): THREE.Color {
-  const n = Math.sin(x * 0.55 + 1) * Math.cos(z * 0.48) * 0.5 + Math.sin(x * 1.3 + z * 1.1) * 0.25
-  return new THREE.Color().setHSL(0.222 - n * 0.022, 0.47 + n * 0.04, 0.42 + n * 0.04)
-}
 
 export class CityScene {
   private renderer: THREE.WebGLRenderer
   private scene = new THREE.Scene()
-  private camera = new THREE.PerspectiveCamera(34, 1, 0.5, 90)
+  private camera = new THREE.PerspectiveCamera(34, 1, 0.5, 260)
   private models = new ModelLibrary()
-  private paint = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 })
+  private wind = { value: 0 }
+  private edge: Edge = { night: { value: 0 }, time: this.wind, lamps: { value: null }, half: { value: new THREE.Vector2(1, 1) }, corner: { value: CORNER }, haze: { value: new THREE.Color(HAZE) } }
+  private paint = melting(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }), this.edge, 'paint')
   private doomed = new THREE.MeshStandardMaterial({ vertexColors: true, color: '#ff9a88', emissive: '#c8382a', emissiveIntensity: 0.5, roughness: 0.9 })
   private ghost = new THREE.MeshStandardMaterial({ color: '#6fb4e8', emissive: '#3b8fd9', emissiveIntensity: 0.45, transparent: true, opacity: 0.55 })
-  private wind = { value: 0 }
-  private flora = windy(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }), this.wind)
+  private grass = melting(windy(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }), this.wind, 0.16), this.edge, 'plants')
+  private trees = melting(windy(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }), this.wind, 0.006), this.edge, 'plants') // barely stirring
+  private water = new THREE.MeshStandardMaterial({ color: '#7fb3b8', roughness: 0.18, metalness: 0.1 })
+  /** Headlight beams: added to the ground's color, without touching the sharpness kept in alpha. */
+  private light = new THREE.MeshBasicMaterial({
+    vertexColors: true, transparent: true, depthWrite: false, fog: false, opacity: 0, visible: false,
+    blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
+  })
+  private sun = new THREE.DirectionalLight()
+  private sky = new THREE.HemisphereLight()
+  private dark = 0 // 0 is day, 1 is night
+  private darkTo = 0
   private lens: Lens
   private motes: THREE.Points
   private smokeMat = new THREE.MeshLambertMaterial({ color: '#fff6e6', transparent: true, opacity: 0.5 })
@@ -53,7 +65,11 @@ export class CityScene {
   private marker = new THREE.Group()
   private pulse: THREE.Mesh
   private streets: THREE.Mesh | null = null
-  private plants: THREE.InstancedMesh[] = []
+  private green: THREE.Mesh[] = [] // plants, ponds, benches: whatever isn't built on
+  private beyond: THREE.InstancedMesh[] = [] // the scenery past the map
+  private parked: THREE.InstancedMesh | null = null
+  private walkers: Walkers | null = null
+  private railway: Railway | null = null
   private traffic: Traffic | null = null
   private puffs: Puff[] = []
   private puffMesh: THREE.InstancedMesh
@@ -62,6 +78,7 @@ export class CityScene {
   private state: SceneState | null = null
   private roadKey = ''
   private meadowKey = ''
+  private lightKey = ''
   private now = 0
   private last = 0
   private smokeAt = 0
@@ -72,6 +89,8 @@ export class CityScene {
   private dist = 13
   private inset = 0
   private insetBottom = 0
+  private shift = { x: 0, y: 0 } // where the view is centered now, easing toward the insets
+  private near = 0 // 0 shows the whole place, 1 is down at street level
   private running = false
   private small: boolean
   private still: boolean
@@ -90,15 +109,14 @@ export class CityScene {
 
     this.scene.background = new THREE.Color(HAZE)
     this.scene.fog = new THREE.Fog(HAZE, 13, 38)
-    this.scene.add(new THREE.HemisphereLight('#c9d8f0', '#a39a5c', 1.55))
-    const sun = new THREE.DirectionalLight('#ffd08a', 4)
-    sun.position.set(-17, 13, 8)
+    const { sun } = this
+    sun.position.set(-25.5, 19.5, 12)
     sun.castShadow = true
     sun.shadow.mapSize.setScalar(this.small ? 2048 : 4096)
-    Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 14, bottom: -14, near: 1, far: 50 })
+    Object.assign(sun.shadow.camera, { left: -23, right: 23, top: 18, bottom: -18, near: 1, far: 70 })
     sun.shadow.normalBias = 0.015
-    sun.shadow.radius = 3
-    this.scene.add(sun)
+    sun.shadow.radius = 4.5
+    this.scene.add(sun, this.sky)
 
     const flat = (g: THREE.BufferGeometry, m: THREE.Material) => {
       const mesh = new THREE.Mesh(g, m)
@@ -116,6 +134,32 @@ export class CityScene {
     this.motes = this.makeMotes()
     this.lens = new Lens(this.renderer)
     this.scene.add(this.ghosts, this.marker, this.puffMesh, this.motes)
+    this.shine()
+  }
+
+  setNight(on: boolean, instant = false) {
+    this.darkTo = on ? 1 : 0
+    if (instant || this.still) this.dark = this.darkTo
+    this.shine()
+    if (!this.running) this.draw(0)
+  }
+
+  /** Sets every light for the time of day. */
+  private shine() {
+    const k = THREE.MathUtils.smoothstep(this.dark, 0, 1)
+    const mix = (a: number, b: number) => a + (b - a) * k
+    this.edge.night.value = k
+    for (const c of [this.edge.haze.value, this.scene.background as THREE.Color, this.scene.fog!.color]) c.lerpColors(DAY.haze, NIGHT.haze, k)
+    this.sun.color.lerpColors(DAY.sun, NIGHT.sun, k)
+    this.sun.intensity = mix(DAY.sunlight, NIGHT.sunlight)
+    this.sky.color.lerpColors(DAY.sky, NIGHT.sky, k)
+    this.sky.groundColor.lerpColors(DAY.ground, NIGHT.ground, k)
+    this.sky.intensity = mix(DAY.skylight, NIGHT.skylight)
+    this.light.opacity = k
+    this.light.visible = k > 0
+    const motes = this.motes.material as THREE.PointsMaterial
+    motes.color.lerpColors(DAY.motes, NIGHT.motes, k)
+    motes.size = mix(0.022, 0.034)
   }
 
   /** Pixels covered by the chat on the right and at the bottom, so the action stays in the clear part. */
@@ -125,13 +169,11 @@ export class CityScene {
     if (!w || !h) return
     this.inset = inset
     this.insetBottom = insetBottom
-    // Full-screen on a big display needs no more than about 5 million pixels.
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.small ? 1.5 : 2, Math.max(1, Math.sqrt(5e6 / (w * h)))))
+    // Full-screen on a big display needs no more than about 4 million pixels.
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.small ? 1.5 : 2, Math.max(1, Math.sqrt(4e6 / (w * h)))))
     this.renderer.setSize(w, h, false)
     this.lens.resize(w, h)
     this.camera.aspect = w / h
-    this.camera.setViewOffset(w, h, inset / 2, insetBottom / 2, w, h)
-    this.camera.updateProjectionMatrix()
     if (!this.running) this.draw(0)
   }
 
@@ -140,7 +182,9 @@ export class CityScene {
     const before = this.state
     this.state = next
     const { city } = next
-    const roadKey = city.cells.map((c) => (c.road ? 1 : 0)).join('')
+    const farm = city.area === 'farmland'
+    // Country lanes have fences beside the fields, so they follow those too.
+    const roadKey = city.cells.map((c) => (c.road ? 1 : farm && c.zone === 'ind' ? 2 : 0)).join('')
     if (roadKey !== this.roadKey) {
       this.roadKey = roadKey
       this.layStreets(city)
@@ -151,10 +195,21 @@ export class CityScene {
       this.meadowKey = meadowKey
       this.plant(city)
     }
+    const lightKey = city.cells.map((c) => (c.road ? 2 : c.built ? 1 : 0)).join('')
+    if (lightKey !== this.lightKey) {
+      this.lightKey = lightKey
+      this.edge.lamps.value?.dispose()
+      this.edge.lamps.value = lampMap(city)
+    }
     if (first) {
-      this.scene.add(this.terrain(city))
-      this.traffic = new Traffic(city, this.paint, this.small ? 32 : 54)
-      this.scene.add(...this.traffic.meshes)
+      const land = new THREE.Mesh(landGeometry(city), this.paint)
+      const stones = new THREE.Mesh(rocks(city), this.paint)
+      land.receiveShadow = stones.receiveShadow = true
+      const half = halfSize(city)
+      this.edge.half.value.set(half.x, half.z)
+      const cars = { town: 44, downtown: 80, farmland: 12 }[city.area]
+      this.traffic = new Traffic(city, this.paint, this.light, this.small ? Math.ceil(cars * 0.6) : cars)
+      this.scene.add(land, stones, ...this.traffic.meshes)
     }
     this.traffic?.setCity(city)
     // A new city object from Start over must not look like the agent's work.
@@ -176,14 +231,16 @@ export class CityScene {
   dispose() {
     this.setRunning(false)
     this.models.dispose()
+    this.edge.lamps.value?.dispose()
     this.scene.traverse((o) => {
       if (o instanceof THREE.Mesh || o instanceof THREE.Points) o.geometry.dispose()
       if (o instanceof THREE.InstancedMesh) o.dispose()
       if (o instanceof THREE.DirectionalLight) o.dispose()
     })
-    for (const m of [this.paint, this.flora, this.motes.material as THREE.Material, this.doomed, this.ghost, this.smokeMat, this.markerMat, this.pulse.material as THREE.Material]) m.dispose()
+    for (const m of [this.paint, this.grass, this.trees, this.water, this.light, this.motes.material as THREE.Material, this.doomed, this.ghost, this.smokeMat, this.markerMat, this.pulse.material as THREE.Material]) m.dispose()
     this.lens.dispose()
     this.renderer.dispose()
+    this.renderer.forceContextLoss() // switching places makes a new one each time
     this.renderer.domElement.remove()
   }
 
@@ -206,10 +263,11 @@ export class CityScene {
   }
 
   private syncLot(i: number, instant: boolean) {
-    const cell = this.state!.city.cells[i]
+    const { area, cells } = this.state!.city
+    const cell = cells[i]
     const old = this.lots[i]
     const site = !cell.built && cell.by === 'agent'
-    const key = cell.road || !cell.zone ? '' : cell.built ? cell.zone : site ? 'site' : 'empty'
+    const key = cell.road || !cell.zone ? '' : cell.built ? cell.zone : area === 'farmland' && cell.zone === 'ind' ? 'soil' : site ? 'site' : 'empty'
     if (old?.key === key) return
     if (!instant && cell.by === 'agent') this.recent.set(i, this.now + (cell.built ? 6 : 9))
 
@@ -217,7 +275,7 @@ export class CityScene {
     if (old?.mesh) {
       const gone = old.mesh
       gone.material = this.paint
-      const wasBuilding = old.key !== 'site' && old.key !== 'empty'
+      const wasBuilding = !['site', 'soil', 'empty'].includes(old.key)
       if (instant || !wasBuilding) this.scene.remove(gone)
       else {
         this.anims.push({ mesh: gone, start: this.now, length: 1, kind: 'fall', done: () => this.scene.remove(gone) })
@@ -229,10 +287,12 @@ export class CityScene {
     if (!key) return
     const geometry =
       key === 'empty' ? this.models.get('empty', emptyLot)
-        : key === 'site' ? this.models.get('site', buildingSite)
-          : this.models.building(cell.zone!, i)
+        : key === 'soil' ? this.models.get('soil', ploughed)
+          : key === 'site' ? this.models.get('site', buildingSite)
+            : this.models.building(this.state!.city, i, cell.zone!)
+    if (geometry.userData.fixed) lot.turn = 0
     lot.mesh = new THREE.Mesh(geometry, this.paint)
-    lot.mesh.castShadow = key !== 'empty'
+    lot.mesh.castShadow = key !== 'empty' && key !== 'soil'
     lot.mesh.receiveShadow = true
     lot.mesh.rotation.y = lot.turn
     this.place(lot.mesh, i)
@@ -275,10 +335,10 @@ export class CityScene {
         if (cell.road || (cell.built && cell.zone === step.zone)) continue
         const geometry = step.kind === 'road'
           ? this.models.get('newRoad', () => new THREE.BoxGeometry(1, 0.05, 1))
-          : step.zone ? this.models.building(step.zone, i) : null
+          : step.zone ? this.models.building(city, i, step.zone) : null
         if (!geometry) continue
         const mesh = new THREE.Mesh(geometry, this.ghost)
-        mesh.rotation.y = this.facing(i)
+        mesh.rotation.y = geometry.userData.fixed ? 0 : this.facing(i)
         this.place(mesh, i)
         mesh.scale.setScalar(1.015)
         mesh.position.y = step.kind === 'road' ? 0.03 : 0.012
@@ -297,104 +357,40 @@ export class CityScene {
     this.streets.receiveShadow = true
     this.streets.castShadow = true
     this.scene.add(this.streets)
+    for (const old of [this.parked, this.walkers?.mesh, ...(this.railway?.meshes ?? [])]) {
+      if (!old) continue
+      this.scene.remove(old)
+      old.geometry.dispose()
+      if (old instanceof THREE.InstancedMesh) old.dispose()
+    }
+    this.parked = parkedCars(city, this.paint)
+    this.walkers = new Walkers(city, this.paint, this.small)
+    this.railway = new Railway(city, this.paint)
+    this.scene.add(this.parked, this.walkers.mesh, ...this.railway.meshes)
   }
 
-  /** Plants everything that grows where nothing is built. */
+  /** Fills whatever isn't built on: plants, ponds, benches. */
   private plant(city: City) {
-    for (const t of this.plants) {
+    for (const t of this.green) {
       this.scene.remove(t)
       t.geometry.dispose()
-      t.dispose()
+      if (t instanceof THREE.InstancedMesh) t.dispose()
     }
-    this.plants = []
-    const r = rand(5)
-    const m = new THREE.Matrix4()
-    const color = new THREE.Color()
-    const grow = (g: THREE.BufferGeometry, spots: Spot[], shadow: boolean) => {
-      const mesh = new THREE.InstancedMesh(g, this.flora, spots.length)
-      spots.forEach((s, k) => {
-        m.makeRotationY(r() * 6.28).scale(new THREE.Vector3(s.s, s.s * (0.85 + r() * 0.35), s.s)).setPosition(s.x, this.height(city, s.x, s.z), s.z)
-        mesh.setMatrixAt(k, m)
-        mesh.setColorAt(k, s.color)
-      })
-      mesh.castShadow = shadow
+    this.scene.remove(...this.beyond)
+    this.beyond.forEach((b) => b.dispose())
+    this.beyond = outskirts(city, this.models, this.paint)
+    this.scene.add(...this.beyond)
+    this.green = plants(city, this.trees, this.grass, this.small)
+    const add = (g: THREE.BufferGeometry | null, m: THREE.Material) => {
+      if (!g) return
+      const mesh = new THREE.Mesh(g, m)
       mesh.receiveShadow = true
-      this.scene.add(mesh)
-      this.plants.push(mesh)
+      mesh.castShadow = m === this.paint
+      this.green.push(mesh)
     }
-    const cellAt = (x: number, z: number) => [Math.round(x + (city.w - 1) / 2), Math.round(z + (city.h - 1) / 2)]
-    const inCity = (cx: number, cy: number) => cx >= 0 && cy >= 0 && cx < city.w && cy < city.h
-    const grows = (x: number, z: number) => {
-      const [cx, cy] = cellAt(x, z)
-      return !isRoad(city, cx, cy) && (!inCity(cx, cy) || !city.cells[cy * city.w + cx].zone)
-    }
-    const W = city.w + REACH * 1.5
-    const H = city.h + REACH * 1.5
-
-    // Trees: groves behind the houses, a few along the lanes, woods beyond.
-    const round: Spot[] = []
-    const slim: Spot[] = []
-    const tree = (x: number, z: number, s: number) => {
-      const poplar = r() < 0.24
-      const kind = r()
-      if (kind < 0.07) color.setHSL(0.985 + r() * 0.02, 0.75, 0.8) // blossom
-      else if (kind < 0.15) color.setHSL(0.09 + r() * 0.03, 0.72, 0.55) // turning gold
-      else color.setHSL(0.2 + r() * 0.08, 0.42 + r() * 0.16, 0.4 + r() * 0.12)
-      ;(poplar ? slim : round).push({ x, z, s, color: color.clone() })
-    }
-    city.cells.forEach((cell, i) => {
-      const { x, y } = xy(city, i)
-      const X = worldX(city, x)
-      const Z = worldZ(city, y)
-      if (cell.road) {
-        DIRS.forEach(([dx, dy]) => {
-          if (!isRoad(city, x + dx, y + dy) && (x + y) % 2 !== 0 && r() < 0.5) tree(X + dx * 0.42, Z + dy * 0.42, 0.7 + r() * 0.3)
-        })
-      } else if (!cell.zone) for (let k = 0; k < 4; k++) tree(X + r() - 0.5, Z + r() - 0.5, 0.95 + r() * 0.9)
-    })
-    for (let k = 0; k < (this.small ? 260 : 520); k++) {
-      const x = (r() - 0.5) * W
-      const z = (r() - 0.5) * H
-      const [cx, cy] = cellAt(x, z)
-      if (inCity(cx, cy) || isRoad(city, cx, cy)) continue
-      if (Math.sin(x * 0.7) + Math.cos(z * 0.9 + x * 0.2) < 0) continue // clearings
-      tree(x, z, 1.1 + r() * 1.2)
-    }
-    grow(leafyTree(this.small ? 0.4 : 1), round, true)
-    grow(poplarTree(this.small ? 0.4 : 1), slim, true)
-
-    // Grass in tiles, so what is off screen is skipped. Thicker near the town.
-    const tile = 8
-    const per = this.small ? 26 : 110
-    for (let tx = -W / 2; tx < W / 2; tx += tile)
-      for (let tz = -H / 2; tz < H / 2; tz += tile) {
-        const spots: Spot[] = []
-        for (let k = 0; k < tile * tile * per; k++) {
-          const x = tx + r() * tile
-          const z = tz + r() * tile
-          if (!grows(x, z)) continue
-          const out = Math.max(Math.abs(x) - city.w / 2, Math.abs(z) - city.h / 2)
-          if (r() < THREE.MathUtils.smoothstep(out, 2, 11) * 0.75) continue
-          const s = 0.65 + r() * 0.7
-          spots.push({ x, z, s, color: grassColor(x, z).offsetHSL((r() - 0.5) * 0.025, 0.07, r() * 0.05) })
-        }
-        if (spots.length) grow(grassTuft(rand(tx * 31 + tz + 900), 4, 0.08, true), spots, false)
-      }
-
-    // Wildflowers in drifts of one color.
-    const petals = ['#fff6e4', '#f4b3c4', '#ffd767', '#bfa6e6', '#ee8b72']
-    const blooms: Spot[] = []
-    for (let d = 0; d < (this.small ? 90 : 300); d++) {
-      const x = (r() - 0.5) * (city.w + 12)
-      const z = (r() - 0.5) * (city.h + 12)
-      const c = new THREE.Color(petals[Math.floor(r() * petals.length)])
-      for (let k = 0; k < 14; k++) {
-        const fx = x + (r() + r() - 1) * 0.6
-        const fz = z + (r() + r() - 1) * 0.6
-        if (grows(fx, fz)) blooms.push({ x: fx, z: fz, s: 0.9 + r() * 0.7, color: c })
-      }
-    }
-    grow(wildflower(), blooms, false)
+    add(pondGeometry(city), this.water)
+    add(setPieces(city), this.paint)
+    this.scene.add(...this.green)
   }
 
   /** Pollen drifting in the light. */
@@ -409,38 +405,6 @@ export class CityScene {
     return new THREE.Points(g, new THREE.PointsMaterial({ color, size: 0.022, transparent: true, opacity: 0.75, depthWrite: false }))
   }
 
-  /** Flat under the city and its roads, rolling hills beyond. */
-  private height(c: City, x: number, z: number): number {
-    const out = Math.max(Math.abs(x) - c.w / 2, Math.abs(z) - c.h / 2)
-    if (out <= 0.5) return 0
-    let clear = 9
-    for (let k = 0; k < c.w; k++) if (isRoad(c, k, -1) || isRoad(c, k, c.h)) clear = Math.min(clear, Math.abs(x - worldX(c, k)))
-    for (let k = 0; k < c.h; k++) if (isRoad(c, -1, k) || isRoad(c, c.w, k)) clear = Math.min(clear, Math.abs(z - worldZ(c, k)))
-    const rise = THREE.MathUtils.smoothstep(out, 1, 11) * THREE.MathUtils.smoothstep(clear, 0.9, 3)
-    return rise * (1 + 0.6 * Math.sin(x * 0.45 + 1) + 0.5 * Math.cos(z * 0.5 + x * 0.15))
-  }
-
-  private terrain(c: City): THREE.Mesh {
-    const w = c.w + 60
-    const h = c.h + 60
-    const g = new THREE.PlaneGeometry(w, h, w * 2, h * 2).rotateX(-Math.PI / 2)
-    const pos = g.getAttribute('position')
-    const colors = new Float32Array(pos.count * 3)
-    const color = new THREE.Color()
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i)
-      const z = pos.getZ(i)
-      pos.setY(i, this.height(c, x, z) - 0.004)
-      color.copy(grassColor(x, z))
-      colors.set([color.r, color.g, color.b], i * 3)
-    }
-    g.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-    g.computeVertexNormals()
-    const mesh = new THREE.Mesh(g, this.paint)
-    mesh.receiveShadow = true
-    return mesh
-  }
-
   // ---- Every frame ----------------------------------------------------------
 
   private frame(ms: number) {
@@ -453,6 +417,13 @@ export class CityScene {
     if (!this.state) return
     this.now += dt
     this.traffic?.update(dt, this.now)
+    this.walkers?.update(dt, this.now)
+    this.railway?.update(dt)
+    if (this.dark !== this.darkTo) {
+      const step = dt / DUSK
+      this.dark += Math.max(-step, Math.min(step, this.darkTo - this.dark))
+      this.shine()
+    }
     this.runAnims()
     this.moveCranes()
     this.updatePuffs(dt)
@@ -460,7 +431,7 @@ export class CityScene {
     this.aim(dt)
     this.wind.value = this.still ? 0 : this.now
     this.motes.position.set(Math.sin(this.now * 0.11) * 0.8, Math.sin(this.now * 0.4) * 0.12, Math.cos(this.now * 0.09) * 0.8)
-    this.lens.render(this.scene, this.camera)
+    this.lens.render(this.scene, this.camera, this.dist, this.edge.night.value)
   }
 
   private runAnims() {
@@ -541,13 +512,51 @@ export class CityScene {
     return groups
   }
 
+  /** How far back the camera must stand to see the whole place, and the pixels to shift the view to center it. */
+  private fit(turn: number, pitch: number) {
+    const { city } = this.state!
+    const tall = city.area === 'downtown' ? 3 : 0.6
+    const w = Math.max(1, this.host.clientWidth)
+    const h = Math.max(1, this.host.clientHeight)
+    const tan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))
+    const BAR = 56 // the stats and tabs along the top
+    const across = tan * ((w - this.inset) / h) * (w < h ? 1.3 : 1)
+    const up = tan * Math.max(0.3, (h - this.insetBottom - BAR) / h) * 1.15
+    const back = new THREE.Vector3(Math.sin(turn) * Math.cos(pitch), Math.sin(pitch), Math.cos(turn) * Math.cos(pitch))
+    const right = new THREE.Vector3(0, 1, 0).cross(back).normalize()
+    const top = back.clone().cross(right)
+    const pts: [number, number, number][] = []
+    // The map reaches the sides of the screen; the scenery runs on past them.
+    for (const x of [-1, 1]) for (const z of [-1, 1]) for (const y of [0, tall]) {
+      const p = new THREE.Vector3((x * city.w) / 2, y, (z * city.h) / 2)
+      pts.push([p.dot(right), p.dot(top), p.dot(back)])
+    }
+    const box = (d: number) => {
+      const xs = pts.map(([a, , b]) => a / (d - b))
+      const ys = pts.map(([, a, b]) => a / (d - b))
+      return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
+    }
+    let near = Math.max(...pts.map((p) => p[2])) + 1
+    let far = 200
+    for (let k = 0; k < 18; k++) {
+      const d = (near + far) / 2
+      const [l, r, b, t] = box(d)
+      if (r - l <= across * 2 && t - b <= up * 2) far = d
+      else near = d
+    }
+    const [l, r, b, t] = box(far)
+    const px = h / 2 / tan
+    return { dist: far, x: ((l + r) / 2) * px, y: -((t + b) / 2) * px - BAR / 2 }
+  }
+
   private aim(dt: number) {
     const { city, scan } = this.state!
     const places = this.places()
     const to = new THREE.Vector3()
-    let dist = 8.5
+    let dist = 0
     let ring = 0
-    let pace = 1.5
+    let pace = 1.3
+    let close = 1
     if (places.length) {
       const key = (this.state!.plan?.id ?? 'built') + places.map((p) => p[0]).join()
       if (key !== this.focusKey) {
@@ -560,26 +569,34 @@ export class CityScene {
       to.set(worldX(city, mean((p) => p.x)), 0, worldZ(city, mean((p) => p.y)))
       const spread = Math.max(...pts.map((p) => Math.hypot(worldX(city, p.x) - to.x, worldZ(city, p.y) - to.z)))
       ring = spread + 0.85
-      dist = 5.8 + spread * 1.5
+      dist = 6.6 + spread * 1.5
     } else if (scan !== null) {
       this.focusKey = ''
       if (scan >= 0) {
-        const hood = city.cells.flatMap((c, i) => (c.hood === scan && c.zone === 'resLow' ? [xy(city, i)] : []))
+        const hood = city.cells.flatMap((c, i) => (c.hood === scan && c.zone ? [xy(city, i)] : []))
         if (hood.length) {
           const mid = (v: number[]) => (Math.min(...v) + Math.max(...v)) / 2
           to.set(worldX(city, mid(hood.map((p) => p.x))), 0, worldZ(city, mid(hood.map((p) => p.y))))
         }
         ring = 2.4
-        dist = 10
-        pace = 2.6
-      } else dist = 15
+        dist = 10.5
+        pace = 2.4
+      } else close = 0
     } else {
       this.focusKey = ''
-      if (!this.still) to.set(Math.sin(this.now * 0.045 + 0.4) * 5.5 - 1, 0, Math.sin(this.now * 0.033) * 3)
+      close = 0
     }
 
+    const w = this.host.clientWidth
+    const h = this.host.clientHeight
+    const portrait = w - this.inset < h - this.insetBottom
+    // At rest the camera swings slowly around the place. Tall screens look along its length.
+    const turn = (portrait ? 1.2 : 0.62) + (this.still ? 0 : Math.sin(this.now * 0.05) * 0.42)
+    const high = portrait ? 0.74 : 0.6
+    let [cx, cy] = [0, 0]
+    if (!close) ({ dist, x: cx, y: cy } = this.fit(turn, high))
+
     const blend = this.still || !dt ? 1 : 1 - Math.exp(-dt * pace)
-    const away = this.look.distanceTo(to)
     if (blend === 1) {
       this.look.copy(to)
       this.glide.set(0, 0, 0)
@@ -589,14 +606,19 @@ export class CityScene {
       this.glide.addScaledVector(to.clone().sub(this.look), pull * pull * dt).multiplyScalar(1 / (1 + 2 * pull * dt))
       this.look.addScaledVector(this.glide, dt)
     }
-    // Pull back a little while travelling, and on narrow screens.
-    const narrow = Math.min(1.7, Math.max(1, 1.25 / Math.max(0.5, (this.host.clientWidth - this.inset) / Math.max(1, this.host.clientHeight - this.insetBottom))))
-    this.dist += ((dist + (this.still ? 0 : Math.min(3.5, away * 0.35))) * narrow - this.dist) * blend
-    // The opening: from high in the haze, easing down into town.
+    // On narrow screens, stand back far enough to see around the place at work.
+    if (close && city.area === 'downtown') dist += 3
+    if (close) dist *= Math.min(1.7, Math.max(1, 1.25 / Math.max(0.5, (w - this.inset) / Math.max(1, h - this.insetBottom))))
+    this.dist += (dist - this.dist) * blend
+    this.near += (close - this.near) * blend
+    this.shift.x += (this.inset / 2 + cx - this.shift.x) * blend
+    this.shift.y += (this.insetBottom / 2 + cy - this.shift.y) * blend
+    this.camera.setViewOffset(w, h, this.shift.x, this.shift.y, w, h)
+    // The opening: from high in the haze, easing down toward the land.
     const settle = this.still ? 1 : 1 - (1 - Math.min(1, this.now / OPENING)) ** 3
-    const range = this.dist * (1 + 0.9 * (1 - settle))
-    const turn = 0.62 + (this.still ? 0 : Math.sin(this.now * 0.07) * 0.4)
-    const pitch = 0.52 + 0.28 * (1 - settle)
+    const range = this.dist * (1 + 0.45 * (1 - settle))
+    const street = city.area === 'downtown' ? 0.86 : 0.54 // look down between the towers
+    const pitch = high + (street - high) * this.near + 0.2 * (1 - settle)
     this.camera.position.set(
       this.look.x + Math.sin(turn) * Math.cos(pitch) * range,
       Math.sin(pitch) * range,
@@ -604,9 +626,9 @@ export class CityScene {
     )
     // The haze starts beyond whatever the camera is looking at, however far back it is.
     const fog = this.scene.fog as THREE.Fog
-    fog.near = range + 4
-    fog.far = range + 29
-    this.camera.lookAt(this.look.x, 0.3, this.look.z)
+    fog.near = range + 6
+    fog.far = range + 75
+    this.camera.lookAt(this.look.x, 0.3 * this.near, this.look.z)
 
     this.marker.visible = ring > 0
     if (!ring) return

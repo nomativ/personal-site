@@ -1,7 +1,7 @@
 // The browser side of the live agent: holds the conversation, runs the tools
 // against the sim, and calls /api/agent one step at a time.
 import type Anthropic from '@anthropic-ai/sdk'
-import { City, Plan, PlanStep, Zone, describe, idx, neighbors, tick } from './sim'
+import { AREAS, City, Plan, PlanStep, Zone, describe, idx, neighbors, tick } from './sim'
 
 export type AgentEvent =
   | { type: 'text'; text: string }
@@ -20,7 +20,6 @@ export interface LiveDeps {
 
 const MAX_STEPS = 8
 const WEEK_SHOWN_MS = 700 // so the visitor sees each skipped week happen
-const LEGEND = "# road, . empty, h small houses, a apartments, s shops, i industry; capitals are zoned lots still waiting to grow"
 
 function cityText(c: City): string {
   const rows: string[] = []
@@ -37,9 +36,12 @@ function cityText(c: City): string {
     }
     rows.push(`${String(y).padStart(2)} ${row}`)
   }
+  const { name, about, zones } = AREAS[c.area]
+  const legend = `# road, . green space, h (resLow) ${zones.resLow.name}, a (resHigh) ${zones.resHigh.name}, s (com) ${zones.com.name}, i (ind) ${zones.ind.name}; capitals are zoned lots still waiting to grow`
   return [
+    `This is ${name}: ${about}.`,
     describe(c),
-    `Map, ${c.w} columns (x 0-${c.w - 1}) by ${c.h} rows (y 0-${c.h - 1}). ${LEGEND}.`,
+    `Map, ${c.w} columns (x 0-${c.w - 1}) by ${c.h} rows (y 0-${c.h - 1}). ${legend}.`,
     `Neighborhoods: ${c.hoods.join(', ')} (by quarter of the map).`,
     rows.join('\n'),
   ].join('\n')

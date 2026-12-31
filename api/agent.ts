@@ -52,7 +52,7 @@ function allowed(m: Anthropic.MessageParam): boolean {
     types.includes(b?.type) && !('cache_control' in b) && (b.type !== 'tool_result' || typeof b.content === 'string'))
 }
 
-const SYSTEM = `You are the agent inside a small city-builder demo on a personal website. The visitor is the mayor; you are their chief of staff.
+const SYSTEM = `You are the agent inside a small city-builder demo on a personal website. The visitor switches between three little places (a town, a downtown, farmland); get_city says which one this is and what each zone means there. The visitor is the mayor; you are their chief of staff.
 
 Rules:
 - It stays the visitor's city: they decide, you take the tedium away. Don't change the city on your own.
@@ -64,6 +64,7 @@ Rules:
 - Zone only lots that touch a road, and never road cells. If a new area needs a road, put the road step before its zoning.
 - When a tool reports a problem with a plan, fix it and offer it again without mentioning it.
 - Talk in plain words, no jargon, at most 3 short sentences. No lists.
+- Use the names of this place, like fields or brownstones, never the zone codes.
 - Stay on this city. For anything else, say in one sentence that you only run this city.`
 
 const tools: Anthropic.Tool[] = [
@@ -88,7 +89,7 @@ const tools: Anthropic.Tool[] = [
             type: 'object',
             properties: {
               label: { type: 'string', description: 'What this step does, in plain words.' },
-              kind: { type: 'string', enum: ['road', 'zone', 'bulldoze'], description: 'bulldoze clears the cells for good: buildings, their zoning, and roads.' },
+              kind: { type: 'string', enum: ['road', 'zone', 'bulldoze'], description: 'bulldoze clears the cells for good (buildings, their zoning, and roads) and leaves green space with trees.' },
               zone: { type: 'string', enum: ['resLow', 'resHigh', 'com', 'ind', 'none'], description: "For kind zone; 'none' otherwise." },
               optional: { type: 'boolean', description: 'True if the visitor may leave it out.' },
               cells: {

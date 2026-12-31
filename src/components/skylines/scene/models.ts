@@ -3,22 +3,24 @@
 // One map cell is 1 unit. The front of a building faces +z.
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
-import { rng, type Zone } from '../sim'
+import { rng } from '../sim'
 
 export type Rand = () => number
-type Tint = THREE.ColorRepresentation
+export type Tint = THREE.ColorRepresentation
 
 export const rand = (seed: number): Rand => rng(seed * 2654435761)
 
-const pick = <T,>(r: Rand, list: T[]): T => list[Math.floor(r() * list.length)]
+export const pick = <T,>(r: Rand, list: T[]): T => list[Math.floor(r() * list.length)]
 
 /** The same color, a little lighter, darker or warmer, so nothing looks printed. */
-function vary(r: Rand, color: Tint, by = 0.05): THREE.Color {
+export function vary(r: Rand, color: Tint, by = 0.05): THREE.Color {
   return new THREE.Color(color).offsetHSL((r() - 0.5) * by * 0.35, (r() - 0.5) * by, (r() - 0.5) * by * 1.5)
 }
 
 export const GLOW = new THREE.Color('#ffc46b').multiplyScalar(2.3)
-const LEAF = ['#6f9440', '#7fa348', '#5e8439', '#8bab4f']
+const HEADLIGHT = new THREE.Color('#fff3c4').multiplyScalar(3)
+const TAILLIGHT = new THREE.Color('#d8402f').multiplyScalar(2.2)
+export const LEAF = ['#6f9440', '#7fa348', '#5e8439', '#8bab4f']
 const PETALS = ['#f6efe2', '#f2b8c6', '#f3cf62', '#b9a2dc', '#e8806a']
 export const GRASS = '#829f45'
 
@@ -119,6 +121,55 @@ export class Builder {
     return this
   }
 
+  /**
+   * A tree crown: clumps of small rounded leaves. Light falls on the crown as a whole,
+   * with each clump only slightly its own shape, which is what makes it look painted.
+   */
+  crown(r: Rand, clumps: [number, number, number, number][], perClump: number, leaf: number, dark: Tint, light: Tint) {
+    const mid = new THREE.Vector3()
+    clumps.forEach(([x, y, z]) => mid.add(new THREE.Vector3(x, y, z)))
+    mid.divideScalar(clumps.length)
+    const low = Math.min(...clumps.map(([, y, , s]) => y - s))
+    const high = Math.max(...clumps.map(([, y, , s]) => y + s))
+    const a = new THREE.Color(dark)
+    const b = new THREE.Color(light)
+    const c = new THREE.Color()
+    const pos: number[] = []
+    const nor: number[] = []
+    const col: number[] = []
+    for (const [x, y, z, s] of clumps) {
+      const tone = (r() - 0.5) * 0.16
+      this.blob(s * 0.8, x, y, z, a.clone().multiplyScalar(0.62), 0.9, a)
+      for (let i = 0; i < perClump; i++) {
+        const v = 1 - (2 * (i + 0.5)) / perClump
+        const ring = Math.sqrt(1 - v * v)
+        const t = i * 2.39996 + r()
+        const out = new THREE.Vector3(Math.cos(t) * ring, v, Math.sin(t) * ring)
+        const p = out.clone().multiplyScalar(s * (0.8 + r() * 0.3)).add(new THREE.Vector3(x, y, z))
+        const lit = p.clone().sub(mid).normalize().multiplyScalar(0.75).addScaledVector(out, 0.45).add(new THREE.Vector3(0, 0.25, 0)).normalize()
+        const face = out.clone().add(new THREE.Vector3(r() - 0.5, r() - 0.2, r() - 0.5).multiplyScalar(0.8)).normalize()
+        const u = new THREE.Vector3(0.01, 1, 0).cross(face).normalize().applyAxisAngle(face, r() * 6.28)
+        const w = face.clone().cross(u)
+        const size = leaf * (0.75 + r() * 0.55)
+        c.copy(a).lerp(b, THREE.MathUtils.clamp(((p.y - low) / (high - low)) * 0.75 + (v * 0.5 + 0.5) * 0.3 + tone + (r() - 0.5) * 0.14, 0, 1))
+        // A rounded leaf from two triangles.
+        const q = [[-1, 0], [0, -0.7], [1, 0], [-1, 0], [1, 0], [0, 0.7]]
+        for (const [cu, cw] of q) {
+          pos.push(p.x + (u.x * cu + w.x * cw) * size, p.y + (u.y * cu + w.y * cw) * size, p.z + (u.z * cu + w.z * cw) * size)
+          nor.push(lit.x, lit.y, lit.z)
+          col.push(c.r, c.g, c.b)
+        }
+      }
+    }
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3))
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
+    g.applyMatrix4(this.frame)
+    this.parts.push(g)
+    return this
+  }
+
   bush(r: Rand, x: number, z: number, s: number, flowers = false) {
     const g = pick(r, LEAF)
     const high = new THREE.Color(g).offsetHSL(-0.02, 0.04, 0.1)
@@ -129,8 +180,8 @@ export class Builder {
   }
 
   /** A few blades of grass, lit like the ground they stand on. */
-  tuft(r: Rand, x: number, z: number, h: number) {
-    const blades = grassTuft(r, 4, h)
+  tuft(r: Rand, x: number, z: number, h: number, root?: Tint, tip?: Tint) {
+    const blades = grassTuft(r, 4, h, root, tip)
     blades.applyMatrix4(new THREE.Matrix4().makeTranslation(x, 0, z).premultiply(this.frame))
     this.parts.push(blades)
     return this
@@ -167,33 +218,23 @@ export class Builder {
     return this.box(span, 0.022, 0.035, 0, y + rise, z, new THREE.Color(roof).multiplyScalar(0.85))
   }
 
-  /** Merges the parts, then bends them a touch so no wall is quite straight. */
-  build(lean = 0, wobble = 0): THREE.BufferGeometry {
+  /** Merges the parts into one geometry. */
+  build(): THREE.BufferGeometry {
     const merged = mergeGeometries(this.parts)
     this.parts.forEach((p) => p.dispose())
     this.parts = []
     if (!merged) throw new Error('empty model')
-    if (lean || wobble) {
-      const p = merged.getAttribute('position')
-      for (let i = 0; i < p.count; i++) {
-        const x = p.getX(i)
-        const y = p.getY(i)
-        const z = p.getZ(i)
-        p.setX(i, x + y * lean + Math.sin(y * 9 + z * 6) * wobble)
-        p.setZ(i, z + Math.sin(y * 8 + x * 7 + 1) * wobble)
-      }
-    }
     return merged
   }
 }
 
-/** Curved blades. With `white`, the color comes from the instance instead. */
-export function grassTuft(r: Rand, blades: number, h: number, white = false) {
+/** Curved blades, for grass and for crops. */
+export function grassTuft(r: Rand, blades: number, h: number, root: Tint = '#728f3c', tipColor: Tint = '#9dba55') {
   const pos: number[] = []
   const nor: number[] = []
   const col: number[] = []
-  const low = new THREE.Color(white ? '#b8ba94' : '#728f3c')
-  const high = new THREE.Color(white ? '#ffffff' : '#9dba55')
+  const low = new THREE.Color(root)
+  const high = new THREE.Color(tipColor)
   for (let i = 0; i < blades; i++) {
     const a = r() * Math.PI * 2
     const x = (r() - 0.5) * h * 0.9
@@ -228,12 +269,12 @@ export function wildflower() {
   return b.box(0.009, 0.006, 0.009, 0, 0.046, 0, '#ffd257').build()
 }
 
-const GLASS: Tint[] = ['#5b7f90', '#6d93a0', '#527284', GLOW, GLOW]
-const TRIM = '#f3efe6'
-const LOT_TOP = 0.03
+export const GLASS: Tint[] = ['#5b7f90', '#6d93a0', '#527284', GLOW, GLOW]
+export const TRIM = '#f3efe6'
+export const LOT_TOP = 0.03
 
 /** Windows on all four sides of a box centered on (0, z). */
-function windows(b: Builder, r: Rand, w: number, d: number, z: number, y0: number, floors: number, step: number, size: [number, number], gap: number, frame = true, skipFront = 0) {
+export function windows(b: Builder, r: Rand, w: number, d: number, z: number, y0: number, floors: number, step: number, size: [number, number], gap: number, frame = true, skipFront = 0, panes = GLASS) {
   const [ww, wh] = size
   for (let f = 0; f < floors; f++) {
     const y = y0 + f * step
@@ -244,7 +285,7 @@ function windows(b: Builder, r: Rand, w: number, d: number, z: number, y0: numbe
         const o = (i - (n - 1) / 2) * gap
         for (const side of [1, -1]) {
           if (front && side === 1 && f < skipFront) continue
-          const glass = pick(r, GLASS)
+          const glass = pick(r, panes)
           if (front) {
             if (frame) b.box(ww + 0.02, wh + 0.02, 0.008, o, y - 0.01, z + (side * d) / 2, TRIM)
             b.box(ww, wh, 0.016, o, y, z + (side * d) / 2, glass)
@@ -258,7 +299,7 @@ function windows(b: Builder, r: Rand, w: number, d: number, z: number, y0: numbe
   }
 }
 
-function house(seed: number) {
+export function house(seed: number) {
   const r = rand(seed + 11)
   const b = new Builder()
   const wall = pick(r, ['#e9dfcb', '#d8c4a4', '#c9d3d6', '#f0ece2', '#b9c6b2', '#cf9f7c', '#a9b8c6'])
@@ -320,12 +361,12 @@ function house(seed: number) {
   return g
 }
 
-function apartments(seed: number) {
+export function apartments(seed: number, tall = 0) {
   const r = rand(seed + 101)
   const b = new Builder()
   const wall = pick(r, ['#c98f6d', '#e3d8c4', '#a9644c', '#cfd4d6', '#d9b98c'])
   const accent = pick(r, ['#7c8c8f', '#7d4f3d', '#e9e4d8', '#6b7f86'])
-  const floors = 5 + Math.floor(r() * 3)
+  const floors = tall || 5 + Math.floor(r() * 3)
   const step = 0.185
   const w = 0.76
   const d = 0.56
@@ -360,7 +401,7 @@ function apartments(seed: number) {
   return b.build()
 }
 
-function shop(seed: number) {
+export function shop(seed: number) {
   const r = rand(seed + 211)
   const b = new Builder()
   const wall = pick(r, ['#d6c3a3', '#b8694d', '#dfe2e1', '#8fa3ad', '#e5cf9d', '#a5806a'])
@@ -394,7 +435,7 @@ function shop(seed: number) {
 /** Where smoke leaves each factory model, by variant. */
 const CHIMNEY = new THREE.Vector3(-0.32, 0.86, -0.28)
 
-function factory(seed: number) {
+export function factory(seed: number) {
   const r = rand(seed + 307)
   const b = new Builder()
   const wall = pick(r, ['#9c5a44', '#a7adb0', '#c0a878', '#7f919b'])
@@ -432,35 +473,6 @@ function factory(seed: number) {
   const g = b.build()
   g.userData.smoke = CHIMNEY
   return g
-}
-
-const MAKERS: Record<Zone, { make: (seed: number) => THREE.BufferGeometry; variants: number }> = {
-  resLow: { make: house, variants: 14 },
-  resHigh: { make: apartments, variants: 5 },
-  com: { make: shop, variants: 9 },
-  ind: { make: factory, variants: 6 },
-}
-
-/** Building models, made once per variant and shared. */
-export class ModelLibrary {
-  private cache = new Map<string, THREE.BufferGeometry>()
-
-  building(zone: Zone, cell: number): THREE.BufferGeometry {
-    const { make, variants } = MAKERS[zone]
-    const v = Math.floor(rand(cell + 3)() * variants)
-    return this.get(`${zone}${v}`, () => make(v))
-  }
-
-  get(key: string, make: () => THREE.BufferGeometry): THREE.BufferGeometry {
-    let g = this.cache.get(key)
-    if (!g) this.cache.set(key, (g = make()))
-    return g
-  }
-
-  dispose() {
-    this.cache.forEach((g) => g.dispose())
-    this.cache.clear()
-  }
 }
 
 export function emptyLot() {
@@ -501,26 +513,6 @@ export function craneArm() {
     .build()
 }
 
-/** Trees are pale; each instance brings its own color. */
-export function leafyTree(detail = 1) {
-  const r = rand(31)
-  const b = new Builder()
-  b.cyl(0.014, 0.026, 0.17, 0, 0, 0, '#8a6b4c', 7)
-  for (const [x, y, z, s] of [[0, 0.27, 0, 0.115], [0.075, 0.2, 0.035, 0.075], [-0.065, 0.21, -0.045, 0.078], [-0.01, 0.2, 0.08, 0.065]]) {
-    b.blob(s * 0.88, x, y, z, '#7d8a78', 0.95, '#c2ccb4')
-    b.leaves(r, Math.round((s / 0.115) ** 1.5 * 230 * detail), [x, y, z], [s, s * 0.95, s], 0.0135 / Math.sqrt(detail), '#9aa88e', '#ffffff')
-  }
-  return b.build(0.03)
-}
-
-export function poplarTree(detail = 1) {
-  const r = rand(32)
-  const b = new Builder()
-  b.cyl(0.012, 0.02, 0.1, 0, 0, 0, '#8a6b4c', 6)
-  b.blob(0.07, 0, 0.29, 0, '#76846f', 3, '#c8d2ba')
-  return b.leaves(r, 420 * detail, [0, 0.29, 0], [0.085, 0.235, 0.085], 0.014 / Math.sqrt(detail), '#96a48a', '#ffffff').build()
-}
-
 /** Cars point along +x. White parts take the paint color. */
 export function carModel() {
   const b = new Builder()
@@ -528,8 +520,18 @@ export function carModel() {
   b.box(0.14, 0.04, 0.1, -0.012, 0.067, 0, '#2a3640')
   b.box(0.11, 0.008, 0.098, -0.014, 0.105, 0, '#ffffff')
   wheels(b, 0.08, 0.055)
-  b.box(0.006, 0.014, 0.09, 0.13, 0.044, 0, '#fff3c4')
-  b.box(0.006, 0.014, 0.09, -0.13, 0.044, 0, '#c22f25')
+  b.box(0.006, 0.014, 0.09, 0.13, 0.044, 0, HEADLIGHT)
+  b.box(0.006, 0.014, 0.09, -0.13, 0.044, 0, TAILLIGHT)
+  return b.build()
+}
+
+export function busModel() {
+  const b = new Builder()
+  b.box(0.4, 0.13, 0.13, 0, 0.026, 0, '#ffffff').box(0.36, 0.01, 0.11, 0, 0.156, 0, '#f2f0ea')
+  for (const s of [-1, 1]) for (let i = 0; i < 5; i++) b.box(0.056, 0.045, 0.004, -0.14 + i * 0.07, 0.09, s * 0.066, GLOW)
+  b.box(0.004, 0.06, 0.11, 0.2, 0.08, 0, '#2a3640')
+  b.box(0.006, 0.014, 0.1, 0.2, 0.044, 0, HEADLIGHT).box(0.006, 0.014, 0.1, -0.2, 0.044, 0, TAILLIGHT)
+  wheels(b, 0.12, 0.06)
   return b.build()
 }
 
@@ -549,4 +551,14 @@ function wheels(b: Builder, x: number, z: number) {
       const m = new THREE.Matrix4().makeRotationX(Math.PI / 2).setPosition(sx * x, 0.024, sz * z)
       b.add(new THREE.CylinderGeometry(0.024, 0.024, 0.02, 8), '#1d1f22', m)
     }
+}
+
+/** Someone out for a walk, facing +x. White parts take the coat color. */
+export function personModel() {
+  return new Builder()
+    .box(0.014, 0.04, 0.024, 0, 0, 0, '#4a5560')
+    .cyl(0.012, 0.02, 0.05, 0, 0.036, 0, '#ffffff', 8)
+    .blob(0.014, 0, 0.1, 0, '#d9a886')
+    .blob(0.0135, -0.003, 0.105, 0, '#5a4030', 0.8)
+    .build()
 }

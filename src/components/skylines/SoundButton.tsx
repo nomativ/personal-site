@@ -18,8 +18,8 @@ const remember = (on: boolean) => {
   }
 }
 
-/** Plays the ambience and lets the visitor turn it off. `play` waits for the town to appear. */
-export default function SoundButton({ play }: { play: boolean }) {
+/** Plays the ambience and lets the visitor turn it off. `play` waits for the town to appear. At night, crickets take over from the birds. */
+export default function SoundButton({ play, night }: { play: boolean; night: boolean }) {
   const [audible, setAudible] = useState(false)
   const sound = useRef<Ambience | null>(null)
   const muted = useRef(wasMuted())
@@ -47,6 +47,10 @@ export default function SoundButton({ play }: { play: boolean }) {
       sound.current = null
     }
   }, [play])
+
+  useEffect(() => {
+    if (sound.current) sound.current.night = night
+  }, [play, night])
 
   const Icon = audible ? Volume2 : VolumeX
   return (
